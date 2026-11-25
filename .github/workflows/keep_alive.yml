@@ -13,7 +13,7 @@ jobs:
     steps:
       - name: Ping CVISUAL WhatsApp Gateway on Render
         run: |
-          RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" --max-time 30 "https://cvisual-whatsapp-gateway.onrender.com/health")
+          RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" --max-time 30 "https://cvisual-whatsapp-gateway-e79p.onrender.com/health")
           echo "$RESPONSE"
           STATUS=$(echo "$RESPONSE" | grep "HTTP_STATUS" | cut -d':' -f2)
           if [ "$STATUS" = "200" ]; then
