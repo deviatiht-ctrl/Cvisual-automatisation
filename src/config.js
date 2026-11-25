@@ -27,7 +27,7 @@ export const config = {
   publicUrl: (
     process.env.PUBLIC_URL ||
     process.env.RENDER_EXTERNAL_URL ||
-    'https://cvisual-whatsapp-gateway.onrender.com'
+    'https://cvisual-whatsapp-gateway-e79p.onrender.com'
   ).replace(/\/+$/, ''),
 
   // Storage and WhatsApp Multi-Device Session Directory
