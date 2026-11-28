@@ -148,6 +148,16 @@ if (!process.env.VERCEL) {
     } catch (err) {
       console.error('[Cluster Startup Error]:', err.message);
     }
+
+    // 24/7 Self-Ping Keep-Alive to prevent Render free-tier idle spin-down
+    const publicUrl = config.publicUrl;
+    if (publicUrl && publicUrl.startsWith('http')) {
+      const pingIntervalMs = 4 * 60 * 1000; // Ping every 4 minutes (Render idle timeout is 15m)
+      setInterval(() => {
+        fetch(`${publicUrl}/health`).catch(() => {});
+      }, pingIntervalMs);
+      console.log(`📡 24/7 Keep-Alive Heartbeat: Active (${publicUrl}/health every 4m)`);
+    }
   });
 
   const shutdown = async (signal) => {
@@ -158,7 +168,7 @@ if (!process.env.VERCEL) {
     const accounts = clusterManager.getAllAccounts();
     for (const acc of accounts) {
       try {
-        if (acc.isReady()) {
+        if (sessionStore.hasLocalSession(acc.sessionPath)) {
           await sessionStore.backup(acc.accountIndex, acc.sessionPath).catch(() => {});
         }
         await acc.destroyBrowserOnly();

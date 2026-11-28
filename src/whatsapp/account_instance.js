@@ -445,8 +445,8 @@ export class WhatsAppAccountInstance extends EventEmitter {
         syncFullHistory: false,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
-        connectTimeoutMs: 25000,
-        keepAliveIntervalMs: 25000,
+        connectTimeoutMs: 60000,
+        keepAliveIntervalMs: 15000,
         defaultQueryTimeoutMs: 60000,
         msgRetryCounterCache: this.msgRetryCounterCache,
         userDevicesCache: this.userDevicesCache,
@@ -461,7 +461,7 @@ export class WhatsAppAccountInstance extends EventEmitter {
         try {
           await saveCreds();
           if (state.creds?.registered) {
-            sessionStore.scheduleBackup(this.accountIndex, this.sessionPath, 8000);
+            sessionStore.scheduleBackup(this.accountIndex, this.sessionPath, 2000);
           }
         } catch (err) {
           console.warn(`[Account ${this.accountIndex}] saveCreds error:`, err.message);
@@ -688,8 +688,10 @@ export class WhatsAppAccountInstance extends EventEmitter {
           this.emit('disconnected', { accountIndex: this.accountIndex, reason: errMsg });
 
           if (wasRegistered || this.restartAttempts < this.maxRestartAttempts) {
-            this.restartAttempts = Math.min(this.maxRestartAttempts, this.restartAttempts + 1);
-            const backoffMs = Math.min(30000, 2000 * Math.pow(1.5, this.restartAttempts));
+            this.restartAttempts += 1;
+            const backoffMs = wasRegistered
+              ? Math.min(25000, 2000 * Math.min(8, this.restartAttempts))
+              : Math.min(30000, 2000 * Math.pow(1.5, this.restartAttempts));
             console.warn(
               `[Account ${this.accountIndex}] 🔄 Re-koneksyon otomatik nan ${Math.round(backoffMs / 1000)}s (tantativ ${this.restartAttempts})...`
             );
@@ -709,9 +711,10 @@ export class WhatsAppAccountInstance extends EventEmitter {
       console.error(`[Account ${this.accountIndex}] Erreur d'initialisation:`, this.lastError);
       await this.updateStatus('ERROR', { error_message: this.lastError });
 
-      if (this.restartAttempts < this.maxRestartAttempts && !this.isDestroyed) {
+      const hasRegisteredSession = sessionStore.hasLocalSession(this.sessionPath);
+      if ((hasRegisteredSession || this.restartAttempts < this.maxRestartAttempts) && !this.isDestroyed) {
         this.restartAttempts += 1;
-        const backoffMs = Math.min(30000, 3000 * this.restartAttempts);
+        const backoffMs = Math.min(30000, 2000 * Math.min(10, this.restartAttempts));
         this._reconnectTimer = setTimeout(() => {
           if (!this.isDestroyed && gen === this._initGeneration) {
             this.initialize().catch(() => {});
@@ -723,7 +726,7 @@ export class WhatsAppAccountInstance extends EventEmitter {
 
   startBackupSchedule() {
     this.stopBackupSchedule();
-    const interval = config.sessionBackup?.intervalMs || 300000;
+    const interval = config.sessionBackup?.intervalMs || 60000;
     this.backupTimer = setInterval(() => {
       if (this.isReady()) {
         sessionStore.backup(this.accountIndex, this.sessionPath).catch(() => {});

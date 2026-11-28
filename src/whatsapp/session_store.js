@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import zlib from 'zlib';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { db } from '../database.js';
@@ -96,6 +97,63 @@ class SessionStore {
     }
   }
 
+  /**
+   * Packs a local Baileys session directory into a gzipped buffer in-memory.
+   * Completely independent of OS-level tar binaries.
+   */
+  packSessionDir(sessionDir) {
+    if (!fs.existsSync(sessionDir)) return null;
+    const files = fs.readdirSync(sessionDir);
+    const bundle = {};
+    for (const f of files) {
+      if (f.endsWith('.tmp')) continue;
+      const fullPath = path.join(sessionDir, f);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.isFile()) {
+          bundle[f] = fs.readFileSync(fullPath, 'base64');
+        }
+      } catch {}
+    }
+    if (!bundle['creds.json']) return null;
+    return zlib.gzipSync(Buffer.from(JSON.stringify(bundle), 'utf8'));
+  }
+
+  /**
+   * Unpacks a session buffer into a target directory.
+   * Supports both pure in-memory zlib bundles and legacy tar.gz archives.
+   */
+  async unpackSessionBuffer(buffer, sessionDir) {
+    fs.mkdirSync(sessionDir, { recursive: true });
+
+    // 1. Try pure in-memory JSON bundle (fast & robust)
+    try {
+      const unzipped = zlib.gunzipSync(buffer);
+      const bundle = JSON.parse(unzipped.toString('utf8'));
+      if (typeof bundle === 'object' && bundle !== null && bundle['creds.json']) {
+        for (const [filename, b64] of Object.entries(bundle)) {
+          fs.writeFileSync(path.join(sessionDir, filename), Buffer.from(b64, 'base64'));
+        }
+        return true;
+      }
+    } catch {}
+
+    // 2. Fallback to tar extract for any older archives
+    const tmpTar = path.join(os.tmpdir(), `wa-restore-legacy-${Date.now()}.tar.gz`);
+    try {
+      const parentDir = path.dirname(sessionDir);
+      fs.writeFileSync(tmpTar, buffer);
+      await execFileAsync('tar', ['-xzf', tmpTar, '-C', parentDir], { timeout: 20000 });
+      return this.hasLocalSession(sessionDir);
+    } catch {
+      return false;
+    } finally {
+      try {
+        if (fs.existsSync(tmpTar)) fs.unlinkSync(tmpTar);
+      } catch {}
+    }
+  }
+
   async restore(accountIndex, sessionDir) {
     if (!this.isEnabled()) return false;
     const idx = parseInt(accountIndex, 10);
@@ -110,7 +168,6 @@ class SessionStore {
     const supabase = db.getSupabase();
     const bucketName = config.sessionBackup.bucket || 'cvisual-wa-sessions';
     const key = this.getObjectKey(idx);
-    const tmpTar = path.join(os.tmpdir(), `wa-restore-${idx}-${Date.now()}.tar.gz`);
 
     try {
       const { data, error } = await supabase.storage.from(bucketName).download(key);
@@ -121,40 +178,29 @@ class SessionStore {
 
       const arrayBuf = await data.arrayBuffer();
       const buffer = Buffer.from(arrayBuf);
-      if (buffer.length < 100) {
+      if (buffer.length < 50) {
         return false;
       }
 
-      const parentDir = path.dirname(sessionDir);
-      fs.mkdirSync(parentDir, { recursive: true });
-      fs.writeFileSync(tmpTar, buffer);
-
-      await execFileAsync('tar', ['-xzf', tmpTar, '-C', parentDir], { timeout: 20000 });
-
-      if (!this.hasLocalSession(sessionDir)) {
+      const ok = await this.unpackSessionBuffer(buffer, sessionDir);
+      if (!ok || !this.hasLocalSession(sessionDir)) {
         try {
           if (fs.existsSync(sessionDir)) fs.rmSync(sessionDir, { recursive: true, force: true });
         } catch {}
         return false;
       }
 
-      console.log(`[SessionStore] Restored WhatsApp session for Line ${idx} (${(buffer.length / 1024).toFixed(1)} KB).`);
+      console.log(`[SessionStore] ✅ Restored WhatsApp session for Line ${idx} (${(buffer.length / 1024).toFixed(1)} KB).`);
       return true;
     } catch (err) {
       console.warn(`[SessionStore] Restore failed for Line ${idx}:`, err.message);
       return false;
-    } finally {
-      try {
-        if (fs.existsSync(tmpTar)) fs.unlinkSync(tmpTar);
-      } catch {}
     }
   }
 
-  scheduleBackup(accountIndex, sessionDir, delayMs = 6000) {
+  scheduleBackup(accountIndex, sessionDir, delayMs = 3000) {
     if (!this.isEnabled()) return;
     const idx = parseInt(accountIndex, 10);
-    const lastAt = this.lastBackupAt.get(idx) || 0;
-    if (Date.now() - lastAt < 45000) return;
 
     if (this.pendingTimers.has(idx)) {
       clearTimeout(this.pendingTimers.get(idx));
@@ -179,20 +225,10 @@ class SessionStore {
     const supabase = db.getSupabase();
     const bucketName = config.sessionBackup.bucket || 'cvisual-wa-sessions';
     const key = this.getObjectKey(idx);
-    const tmpTar = path.join(os.tmpdir(), `wa-backup-${idx}-${Date.now()}.tar.gz`);
 
     try {
-      const parentDir = path.dirname(sessionDir);
-      const baseName = path.basename(sessionDir);
-
-      await execFileAsync(
-        'tar',
-        ['--warning=no-file-changed', '--ignore-failed-read', '--exclude=*.tmp', '-czf', tmpTar, '-C', parentDir, baseName],
-        { timeout: 25000 }
-      );
-
-      const buffer = fs.readFileSync(tmpTar);
-      if (!buffer || buffer.length < 100) {
+      const buffer = this.packSessionDir(sessionDir);
+      if (!buffer || buffer.length < 50) {
         return false;
       }
 
@@ -207,16 +243,13 @@ class SessionStore {
       }
 
       this.lastBackupAt.set(idx, Date.now());
-      console.log(`[SessionStore] Backed up WhatsApp session for Line ${idx} (${(buffer.length / 1024).toFixed(1)} KB).`);
+      console.log(`[SessionStore] 💾 Backed up WhatsApp session for Line ${idx} (${(buffer.length / 1024).toFixed(1)} KB).`);
       return true;
     } catch (err) {
       console.warn(`[SessionStore] Backup failed for Line ${idx}:`, err.message);
       return false;
     } finally {
       this.inFlightBackups.delete(idx);
-      try {
-        if (fs.existsSync(tmpTar)) fs.unlinkSync(tmpTar);
-      } catch {}
     }
   }
 
