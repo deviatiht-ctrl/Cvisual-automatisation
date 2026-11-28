@@ -18,6 +18,29 @@ function getTodayUtcStartIso() {
   return new Date().toISOString().slice(0, 10) + 'T00:00:00.000Z';
 }
 
+/**
+ * Returns true if current time in Haiti (America/Port-au-Prince) is within night quiet hours:
+ * 20:30 (8:30 PM) to 08:00 (8:00 AM).
+ * During quiet hours, promotional campaigns and renewal reminders are paused to avoid spam complaints.
+ */
+export function isHaitiQuietHours(now = Date.now()) {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Port-au-Prince',
+      hour: 'numeric',
+      minute: 'numeric',
+      hourCycle: 'h23'
+    });
+    const parts = formatter.formatToParts(new Date(now));
+    const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
+    const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
+    const totalMinutes = hour * 60 + minute;
+    return totalMinutes >= 20 * 60 + 30 || totalMinutes < 8 * 60;
+  } catch (e) {
+    return false;
+  }
+}
+
 function buildPhoneVariants(digits) {
   const clean = String(digits || '').replace(/\D/g, '');
   const variants = new Set();
@@ -163,11 +186,12 @@ class SecurGymBridgeWorker {
     this.isProcessingCommands = false;
 
     // Pacing & safety state (hydrated from Supabase outbox on boot)
-    this.dailyReminderCap = Math.min(config.engine.slowLane.dailyReminderLimit || 25, 25);
+    this.dailyReminderCap = Math.min(config.engine.slowLane.dailyReminderLimit || 45, 50);
     this.sentRemindersToday = 0;
     this.sentFastToday = 0;
     this.consecutiveReminders = 0;
     this.lastReminderSentAt = 0;
+    this.lastFastLaneSentAt = 0;
     this.nextSlowLaneAllowedAt = 0;
     this.batchPauseUntil = 0;
     this.hydratedUtcDay = '';
@@ -289,7 +313,7 @@ class SecurGymBridgeWorker {
         const row = Array.isArray(list) ? list[0] : null;
         if (row) {
           const remoteCap = Number(row.daily_limit);
-          const hardAntiBanCap = Math.min(config.engine.slowLane.dailyReminderLimit || 25, 25);
+          const hardAntiBanCap = Math.min(config.engine.slowLane.dailyReminderLimit || 45, 50);
           this.dailyReminderCap =
             Number.isFinite(remoteCap) && remoteCap > 0
               ? Math.min(remoteCap, hardAntiBanCap)
@@ -744,14 +768,6 @@ class SecurGymBridgeWorker {
       }
     }
 
-    if (!isFastLaneKind(effectiveKind) && row.created_at) {
-      const ageMs = Date.now() - new Date(row.created_at).getTime();
-      if (ageMs > 36 * 3600 * 1000) {
-        await this._cancelOutboxRow(row.id, 'Rappel expiré (>36h) annulé pour protection Anti-Ban');
-        return { skip: true };
-      }
-    }
-
     const cleanPhone = normalizePhoneDigits(row.to_phone, config.securgym?.defaultCountryCode || '509');
     if (!cleanPhone || cleanPhone.length < 8) {
       await this._failOutboxRow(row.id, 'Numéro destinataire invalide (minimum 8 chiffres)');
@@ -764,13 +780,20 @@ class SecurGymBridgeWorker {
       return { skip: true };
     }
 
-    // Dynamic reminder re-validation & accurate day recalculation
-    if (
-      effectiveKind === 'reminder_7d' ||
-      effectiveKind === 'reminder_2d' ||
-      effectiveKind === 'reminder' ||
-      /Rappel|Rapèl|Fin d'Abonnement|Fin Abònman/i.test(msg)
-    ) {
+    // Dynamic reminder re-validation & age check (ONLY for expiration countdown reminders, NEVER for campaigns/marketing)
+    const isExpiryReminder =
+      ['reminder_7d', 'reminder_2d', 'reminder', 'reminder_30d'].includes(effectiveKind) ||
+      (effectiveKind === 'manual' && /Rappel|Rapèl|Fin d'Abonnement|Fin Abònman/i.test(msg));
+
+    if (isExpiryReminder && row.created_at) {
+      const ageMs = Date.now() - new Date(row.created_at).getTime();
+      if (ageMs > 36 * 3600 * 1000) {
+        await this._cancelOutboxRow(row.id, 'Rappel expiré (>36h) annulé pour protection Anti-Ban');
+        return { skip: true };
+      }
+    }
+
+    if (isExpiryReminder) {
       const adjustment = adjustReminderMessage(msg, effectiveKind);
       if (adjustment.action === 'cancel') {
         await this._cancelOutboxRow(row.id, adjustment.reason);
@@ -788,6 +811,34 @@ class SecurGymBridgeWorker {
             }
           }).catch(() => {});
         }
+      }
+    }
+
+    // Zero-Leakage: Strip member portal link for JL Fitness exclusively
+    const isJlFitness =
+      /JL FITNESS|JL_FITNESS|JLF-/i.test(row.message || msg) ||
+      /JL FITNESS/i.test(row.gym_name || '') ||
+      row.gym_id === '6ed6093d-557d-4bb9-b3ba-f55fedcf65b3';
+
+    if (isJlFitness) {
+      let cleanedMsg = row.message || msg;
+      cleanedMsg = cleanedMsg.replace(
+        /📱\s*\*(?:Votre Espace Membre en Ligne|Espas Manm Ou sou Entènèt|Your Online Member Portal)[^\n]*\*[\s\S]*?(?=────────────────────────|⚠️|\n\n\n|$)/gi,
+        ''
+      );
+      cleanedMsg = cleanedMsg.replace(/👉\s*https?:\/\/\S*securgym\.com\/(?:m|espace-membre|portal)\S*/gi, '');
+      cleanedMsg = cleanedMsg.replace(
+        /2\.\s*(?:Ou faites votre demande|Oswa fè demand|Or submit your renewal)[^\n]*\n👉\s*https?:\/\/\S*securgym\.com\S*\n[^\n]*/gi,
+        ''
+      );
+      cleanedMsg = cleanedMsg.replace(/\n{3,}/g, '\n\n').trim();
+
+      if (cleanedMsg !== row.message) {
+        row.message = cleanedMsg;
+        await this._rest(`whatsapp_messages_outbox?id=eq.${row.id}`, {
+          method: 'PATCH',
+          body: { message: cleanedMsg }
+        }).catch(() => {});
       }
     }
 
@@ -896,9 +947,24 @@ class SecurGymBridgeWorker {
             if (row) {
               const check = await this._validateAndDeduplicateRow(row);
               if (!check.skip) {
+                const now = Date.now();
+                const isUrgent = check.effectiveKind === 'otp' || check.effectiveKind === 'test';
+                const minSpacingMs = config.engine.fastLane.outboxMinIntervalMs || 150000;
+                const jitterMs = config.engine.fastLane.outboxJitterMs || 60000;
+                const requiredSpacing = minSpacingMs + Math.floor(Math.random() * jitterMs);
+                const elapsed = now - (this.lastFastLaneSentAt || 0);
+
+                if (!isUrgent && this.lastFastLaneSentAt > 0 && elapsed < requiredSpacing) {
+                  // Anti-ban protection: wait remaining minutes before next queued welcome/receipt
+                  nextMs = Math.max(2500, requiredSpacing - elapsed);
+                  this.isDispatchingFast = false;
+                  this._scheduleFastLane(nextMs);
+                  return;
+                }
+
                 await this._markProcessing(row.id, acc.accountIndex);
                 try {
-                  const fastJitter = 1500 + Math.floor(Math.random() * 2500);
+                  const fastJitter = 2000 + Math.floor(Math.random() * 3000);
                   await new Promise(r => setTimeout(r, fastJitter));
 
                   await acc.sendMessage({
@@ -911,11 +977,12 @@ class SecurGymBridgeWorker {
                   });
 
                   this.sentFastToday++;
+                  this.lastFastLaneSentAt = Date.now();
                   await this._markSentAndRecord(row, acc, check.effectiveKind);
                   console.log(
                     `[SecurGYM Fast Lane] ⚡ Sent ${check.effectiveKind} ${row.id} -> +${check.cleanPhone} (Line ${acc.accountIndex})`
                   );
-                  nextMs = 1500;
+                  nextMs = isUrgent ? 1500 : (minSpacingMs + Math.floor(Math.random() * jitterMs));
                 } catch (sendErr) {
                   console.warn(`[SecurGYM Fast Lane] Failed ${row.id}:`, sendErr.message);
                   await this._markRetryOrFail(row, acc, sendErr.message);
@@ -950,6 +1017,12 @@ class SecurGymBridgeWorker {
       try {
         this._rolloverUtcDayIfNeeded();
         const now = Date.now();
+
+        // 1. Quiet Hours: Pause slow lane between 8:30 PM and 8:00 AM Haiti time to protect against anti-ban spam reports
+        if (isHaitiQuietHours(now)) {
+          nextMs = 5 * 60 * 1000;
+          return;
+        }
 
         const allDedicated = await db.getAllDedicatedAccountIndices().catch(() => []);
         const dedicatedSet = new Set([...allDedicated, 3]);

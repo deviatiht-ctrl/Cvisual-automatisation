@@ -61,13 +61,15 @@ export const config = {
       maxDelayMs: 6500,
       minTypingMs: 1500,
       maxTypingMs: 3500,
+      outboxMinIntervalMs: parseInt(process.env.FAST_LANE_OUTBOX_MIN_INTERVAL_MS || '150000', 10), // 2.5 min min delay for queued fast-lane
+      outboxJitterMs: parseInt(process.env.FAST_LANE_OUTBOX_JITTER_MS || '60000', 10),
       dailyLimit: parseInt(process.env.MAX_TRANSACTIONAL_PER_DAY || '300', 10)
     },
 
     slowLane: {
       minIntervalMs: parseInt(process.env.SLOW_LANE_INTERVAL_MIN_MS || '600000', 10),
       maxJitterMs: parseInt(process.env.SLOW_LANE_JITTER_MAX_MS || '360000', 10),
-      dailyReminderLimit: parseInt(process.env.MAX_REMINDERS_PER_DAY || '25', 10),
+      dailyReminderLimit: parseInt(process.env.MAX_REMINDERS_PER_DAY || '45', 10),
       batchPauseThreshold: parseInt(process.env.BATCH_PAUSE_EVERY_N || '5', 10),
       batchPauseDurationMs: parseInt(process.env.BATCH_PAUSE_MS || '600000', 10)
     }
