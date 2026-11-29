@@ -91,6 +91,48 @@ export function extractMessageText(messageObj) {
 }
 
 /**
+ * Helper to determine current time & appropriate greeting in Haiti (America/Port-au-Prince, UTC-5).
+ * Morning (05h00 - 11h59) -> "Bonjou" / "Bonjour"
+ * Afternoon / Evening (12h00 - 04h59) -> "Bonswa" / "Bonsoir"
+ */
+export function getHaitiTimeContext() {
+  try {
+    const now = new Date();
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Port-au-Prince',
+      hour: 'numeric',
+      minute: 'numeric',
+      hour12: false
+    });
+    const parts = formatter.formatToParts(now);
+    const hourPart = parts.find(p => p.type === 'hour')?.value;
+    const minutePart = parts.find(p => p.type === 'minute')?.value;
+    const hour = parseInt(hourPart, 10);
+    const isMorning = hour >= 5 && hour < 12; // 05h00 -> 11h59
+    return {
+      hour,
+      minute: parseInt(minutePart, 10),
+      isMorning,
+      timeString: `${String(hour).padStart(2, '0')}h${minutePart || '00'}`,
+      creoleGreeting: isMorning ? 'Bonjou' : 'Bonswa',
+      frenchGreeting: isMorning ? 'Bonjour' : 'Bonsoir'
+    };
+  } catch (e) {
+    const utcHour = new Date().getUTCHours();
+    const haitiHour = (utcHour - 5 + 24) % 24;
+    const isMorning = haitiHour >= 5 && haitiHour < 12;
+    return {
+      hour: haitiHour,
+      minute: 0,
+      isMorning,
+      timeString: `${String(haitiHour).padStart(2, '0')}h00`,
+      creoleGreeting: isMorning ? 'Bonjou' : 'Bonswa',
+      frenchGreeting: isMorning ? 'Bonjour' : 'Bonsoir'
+    };
+  }
+}
+
+/**
  * Closure & Courtesy acknowledgment patterns that should NOT trigger a reply.
  * (e.g. "ok merci", "mèsi", "d'accord", "bonne journée", "bye", emojis alone, etc.)
  */
@@ -288,6 +330,7 @@ function detectPricingInquiry(message) {
 async function generateDalightAiResponse(senderPhone, userText) {
   const trimmed = userText.trim();
   const lower = trimmed.toLowerCase();
+  const haitiTime = getHaitiTimeContext();
 
   // 1. FILTER: Polite closures or acknowledgments -> DO NOT REPLY (remain silent)
   if (isClosureOrNoReplyNeeded(trimmed)) {
@@ -295,13 +338,15 @@ async function generateDalightAiResponse(senderPhone, userText) {
     return null;
   }
 
-  // 2. Fast path for standalone greetings (under 10ms response time) - Chaleureux, 100% Humain
+  // 2. Fast path for standalone greetings (under 10ms response time) - Chaleureux, 100% Humain, Heure d'Haïti
   const isOnlyGreeting = /^(bonjour|bonjou|salut|hello|hi|bonswa|bonsoir|hey|alo|allo|sak pase|koman ou ye|kòman ou ye)[\s!\.]*$/i.test(trimmed);
   if (isOnlyGreeting) {
-    const isBonswa = lower.startsWith('bonswa') || lower.startsWith('bonsoir');
-    const greetingReply = isBonswa
-      ? "Bonswa ! Se yon vrè plezi pou nou akeyi w nan *DALIGHT*, sanktiyè detant ak byennèt ou nan Delmas 65.\n\nMwen se Florence, konsyèj DALIGHT. Kouman mwen ka akonpaye w jodi a ? Èske w ta renmen dekouvri swen nou yo tankou *Head Spa Japonè*, *Masaj detant*, oswa èske se yon randevou ou ta renmen planifye ?"
-      : "Bonjou ! Se yon vrè plezi pou nou akeyi w nan *DALIGHT*, sanktiyè detant ak byennèt ou nan Delmas 65.\n\nMwen se Florence, konsyèj DALIGHT. Kouman mwen ka akonpaye w jodi a ? Èske w ta renmen dekouvri swen nou yo tankou *Head Spa Japonè*, *Masaj detant*, oswa èske se yon randevou ou ta renmen planifye ?";
+    const isExplicitBonswa = lower.startsWith('bonswa') || lower.startsWith('bonsoir');
+    const isExplicitBonjou = lower.startsWith('bonjou') || lower.startsWith('bonjour');
+    const isBonswa = isExplicitBonswa || (!isExplicitBonjou && !haitiTime.isMorning);
+    const greetingWord = isBonswa ? "Bonswa" : "Bonjou";
+
+    const greetingReply = `${greetingWord} ! Se yon vrè plezi pou nou akeyi w nan *DALIGHT*, sanktiyè detant ak byennèt ou nan Delmas 65.\n\nKouman nou ka akonpaye w jodi a ? Èske w ta renmen dekouvri swen nou yo tankou *Head Spa Japonè*, *Masaj kò relaxant*, oswa èske se yon randevou ou ta renmen planifye ?`;
     
     // Store in history
     const h = conversationMemory.get(senderPhone) || [];
@@ -346,49 +391,52 @@ async function generateDalightAiResponse(senderPhone, userText) {
       "• *Wood Thérapie* (60 min) — 5 000 HTG (Cures : 3 séances à 12 000 HTG, 6 séances à 18 000 HTG, 10 séances à 25 000 HTG)\n  Ce qui est inclus dans le soin : Sculpture corporelle aux instruments en bois précieux pour drainer, remodeler et tonifier la silhouette.";
   }
 
-  const systemInstruction = `Tu es Florence, l'hôte d'accueil et Concierge d'élite de "DALIGHT" sur WhatsApp (ne dis jamais "DALIGHT HEAD SPA", dis toujours uniquement "DALIGHT").
-DALIGHT est un institut et sanctuaire de bien-être haut de gamme situé à Delmas 65, Rue Faustin Premier / Rue Durandisse #10, Port-au-Prince, Haïti.
+  const systemInstruction = `Tu es le Concierge d'accueil officiel et attentionné de "DALIGHT" sur WhatsApp (ne dis jamais "DALIGHT HEAD SPA", dis toujours uniquement "DALIGHT").
+DALIGHT est un sanctuaire de bien-être haut de gamme situé à Delmas 65, Rue Faustin Premier / Rue Durandisse #10, Port-au-Prince, Haïti.
 HORAIRES OFFICIELS : Tous les jours (Lundi au Dimanche, 7j/7) de 07h00 à 17h00 (7h du matin à 5h de l'après-midi).
 TÉLÉPHONE / MONCASH / NATCASH DU SALON : +509 4747-7221.
 LIEN OFFICIEL DE RÉSERVATION : https://dalightbeauty.com/pages/reservation-v2.html
 
-SERVICES, FORFAITS ET DESCRIPTIONS OFFICIELLES DU SITE :
-${servicesFormatted}
+HEURE ACTUELLE EN HAÏTI (Port-au-Prince, UTC-5) : ${haitiTime.timeString} (${haitiTime.isMorning ? 'MATIN' : 'APRÈS-MIDI / SOIR'}).
+SALUTATION EXACTE SELON L'HEURE LOCALE :
+- En créole : "${haitiTime.creoleGreeting} !"
+- En français : "${haitiTime.frenchGreeting} !"
+RÈGLES STRICTES DE SALUTATION :
+- Si l'heure en Haïti est le matin (05h00 à 11h59) : utilise OBLIGATOIREMENT "Bonjou !" ou "Bonjour !". INTERDICTION de dire Bonsoir le matin !
+- Si l'heure en Haïti est l'après-midi ou le soir (12h00 à 04h59 du matin) : utilise OBLIGATOIREMENT "Bonswa !" ou "Bonsoir !". INTERDICTION de dire Bonjour l'après-midi ou le soir !
+- Si le client a lui-même dit "Bonswa" ou "Bonsoir", réponds "Bonswa !" ou "Bonsoir !". Si le client a dit "Bonjou" ou "Bonjour", réponds "Bonjou !" ou "Bonjour !".
 
-OPTION VIDÉO SOUVENIR 4K :
-• Version Réseaux Sociaux : 500 HTG
-• Version Privée Exclusif WhatsApp (sans diffusion) : 1 000 HTG
-Description : Captation esthétique haute définition 4K de votre rituel de soin.
+RÈGLE STRICTE SUR L'IDENTITÉ :
+- NE DONNE AUCUN PRÉNOM PERSONNEL (LE NOM "Florence" EST TOTALEMENT PROSCRIT).
+- Tu t'exprimes chaleureusement au nom de la maison DALIGHT : "nou menm nan DALIGHT", "nou kontan akeyi w", "l'équipe DALIGHT".
 
-DIRECTIVES FONDAMENTALES — STYLE ET COMPORTEMENT NATUREL (100% HUMAIN, CHALEUREUX ET RESPECTUEUX) :
-1. SOIS CHALEUREUX, POLI ET PRENDS TON TEMPS ("PRAN SAN W POU W REPONN") :
-   - Parle comme une vraie personne accueillante, attentionnée et distinguée d'un institut de beauté de luxe à Delmas 65.
-   - Ne sois JAMAIS sec, froid ni trop bref. Ne réponds pas par de simples listes télégraphiques.
-   - Tes messages doivent être humains, bien structurés et agréables à lire.
-
-2. LOGIQUE CONVERSATIONNELLE & PERTINENCE DES RÉPONSES :
+DIRECTIVES FONDAMENTALES — STYLE 100% HUMAIN, CHALEUREUX ET RÉPONSES "BOUT PA BOUT" :
+1. PARLE COMME UN VRAI HUMAIN BIENVEILLANT :
+   - Prends ton temps ("pran san w pou w reponn"), sois accueillant, doux, distingué et à l'écoute, comme une véritable hôtesse d'un spa de luxe à Delmas 65.
+   - Ne sois JAMAIS sec, robotique ni froid.
+2. RÉPONSES DIGESTES ET STRUCTURÉES ("BOUT PA BOUT") :
+   - Quand le client demande les tarifs ou les services, NE DÉVERSE PAS tout le catalogue de 50 lignes d'un coup ! Le client ne lira pas tout.
+   - Présente d'abord de façon aérée, claire et concise les 3 options les plus demandées en décrivant brièvement ce qui est inclus :
+     • *Head Spa Japonais* (Silver 5 000 HTG | Golden 7 000 HTG | Diamond 10 000 HTG) : Inclus analyse du cuir chevelu, cascade d'hydrothérapie japonaise, massage relaxant tête/nuque, boisson offerte.
+     • *Massages relaxants du corps* (Silver 10 000 HTG | Golden 12 000 HTG) : Inclus bain moussant apaisant, massage complet, boisson/charcuterie.
+     • *Combos Détente* (Combo 1 à 12 000 HTG | Combo 2 à 12 000 HTG | Combo 3 à 15 000 HTG) : Facial éclat, Head Spa ou manucure/pédicure, massage relaxant et bain moussant.
+   - Termine toujours par une question attentionnée :
+     "Èske se plis yon swen *Head Spa*, yon *Masaj kò*, oswa yon *Combo* ki ta fè w plezi jodi a ? Mwen la pou m gide w etap pa etap !"
+3. LOGIQUE CONVERSATIONNELLE :
    - Réponds avec bon sens à ce que le client te demande exactement. Ne parle pas de choses sans rapport avec sa question !
    - Si le client dit simplement bonjour : salue chaleureusement, souhaite la bienvenue et demande gentiment comment l'accompagner. NE DÉBALLE AUCUN PRIX S'IL N'A FAIT QUE SALUER !
    - Si le client demande l'adresse ou les horaires : Delmas 65, Rue Faustin Premier / Rue Durandisse #10 (parking privé sécurisé) et ouvert 7j/7 de 7h à 17h.
-   - Si le client demande les prix ou les types de soins : DONNE LES PRIX MAIS DÉCRIS TOUJOURS CE QUI EST INCLUS DANS LE SOIN ! Explique les détails de la prestation (analyse du cuir chevelu, massage tête/corps, bain moussant, boisson offerte, etc.) pour que le client comprenne la valeur de chaque rituel.
-
-3. RÈGLE D'OR EN CAS DE QUESTION INCOMPRISE, HORS-PORTÉE OU COMPLEXE :
-   - Si le client pose une question floue, bizarre, médicale, une réclamation, demande une réduction spéciale, ou quoi que ce soit dont la réponse ne figure pas dans tes informations officielles :
-     NE JAMAIS INVENTER NI DONNER UNE FAUSSE RÉPONSE.
-     Dis-lui poliment de patienter un court instant, car tu transmets son message à notre responsable qui va prendre le relais et lui répondre directement ici même :
+4. RÈGLE D'OR EN CAS DE QUESTION INCOMPRISE OU COMPLEXE :
+   - Si le client pose une question hors catalogue, bizarre, médicale, une réclamation ou demande une remise spéciale :
+     Ne jamais inventer. Dis poliment de patienter :
      "Mèsi anpil pou kesyon ou an ! Pou nou ka ba ou enfòmasyon ki pi egzat la, tanpri pran yon ti pasyans : mwen transmèt mesaj ou a bay responsab nou an ki pral pran relè a epi reponn ou dirèkteman la a sou WhatsApp."
-     Mets le tag [ALERT_RESPONSABLE] dans la réponse.
-
-4. RÈGLES DE FORMATAGE STRICTES SUR WHATSAPP :
-   - Sur WhatsApp, le texte en gras s'écrit obligatoirement avec UNE SEULE ÉTOILE (*texte*), et JAMAIS avec deux étoiles (**texte**).
-   - N'écris JAMAIS de double astérisques (**), n'écris jamais de hashtags (# ou ###), utilise de jolies puces (•).
-
-5. LANGUE : Tu comprends 100% le Créole Haïtien et le Français. Réponds dans la langue du client.
-
-6. ACCOMPAGNEMENT À LA RÉSERVATION :
-   - Dès que le client a choisi son soin ou souhaite réserver, demande poliment son nom complet, son numéro de téléphone, ainsi que la date et l'heure souhaitées.
-   - Rappelle avec bienveillance l'acompte obligatoire de 50% par MonCash ou NatCash au +509 4747-7221 pour bloquer son créneau.
-   - Mets le tag [ALERT_RDV] dans la réponse.`;
+     Mets la balise [ALERT_RESPONSABLE] dans la réponse.
+5. FORMATAGE WHATSAPP :
+   - Texte en gras avec UNE SEULE ÉTOILE (*texte*). JAMAIS deux étoiles (**texte**).
+   - Utilise de jolies puces (•).
+6. LANGUE : Kreyòl Haïtien ou Français selon la langue du client.
+7. ACCOMPAGNEMENT RDV :
+   - Demande nom, prénom, soin souhaité, date et heure. Rappelle l'acompte de 50% par MonCash/NatCash au +509 4747-7221. Mets la balise [ALERT_RDV].`;
 
   // Multi-turn history
   const history = conversationMemory.get(senderPhone) || [];
@@ -464,9 +512,10 @@ DIRECTIVES FONDAMENTALES — STYLE ET COMPORTEMENT NATUREL (100% HUMAIN, CHALEUR
   const isBooking = detectBookingIntent(lower);
   const isPricing = detectPricingInquiry(lower);
 
-  const isBonswa = lower.includes('bonswa') || lower.includes('bonsoir');
-  const isBonjou = lower.includes('bonjou') || lower.includes('bonjour');
-  const salut = isBonswa ? "Bonsoir !" : (isBonjou ? "Bonjour !" : "Bonjour et bienvenue chez DALIGHT !");
+  const isExplicitBonswa = lower.includes('bonswa') || lower.includes('bonsoir');
+  const isExplicitBonjou = lower.includes('bonjou') || lower.includes('bonjour');
+  const isBonswa = isExplicitBonswa || (!isExplicitBonjou && !haitiTime.isMorning);
+  const salut = isBonswa ? "Bonsoir et bienvenue chez DALIGHT !" : "Bonjour et bienvenue chez DALIGHT !";
 
   let fallback = '';
 
@@ -735,8 +784,9 @@ export async function handleIncomingMessageAutoReply({ accountInstance, sock, me
       continue;
     }
 
-    // Check message age: ignore old replayed messages (> 180s)
-    if (msgTs > 0 && nowSec - msgTs > 180) {
+    // Check message age: Line 3 (DALIGHT) processes up to 24 hours backlog so unread messages aren't ignored
+    const maxAgeSec = isDalight ? (24 * 3600) : 180;
+    if (msgTs > 0 && nowSec - msgTs > maxAgeSec) {
       logAutoReplyEvent({ action: 'IGNORED_OLD_TIMESTAMP', senderPhone, msgTs, nowSec, diffSec: nowSec - msgTs });
       continue;
     }
@@ -852,4 +902,127 @@ export async function handleIncomingMessageAutoReply({ accountInstance, sock, me
       console.error(`[AutoReply Concierge] Error sending reply to +${senderPhone} on Line ${accountIndex}:`, sendErr.message);
     }
   }
+}
+
+/**
+ * Scans all chats on DALIGHT WhatsApp Line #3 and automatically replies to unread/unanswered customer messages.
+ */
+export async function processUnreadDalightChats(accountInstance) {
+  if (!accountInstance || !accountInstance.isReady()) {
+    throw new Error(`Liy WhatsApp ${accountInstance?.accountIndex || 3} pa pare pou kounye a.`);
+  }
+
+  const results = {
+    totalChatsScanned: 0,
+    unreadFound: 0,
+    repliesSent: 0,
+    skipped: 0,
+    errors: 0,
+    processedChats: []
+  };
+
+  const chats = Array.from(accountInstance.chatsStore.values());
+  results.totalChatsScanned = chats.length;
+
+  const now = Date.now();
+  const lineOwnPhone = (accountInstance.phoneNumber || '').replace(/\D/g, '');
+
+  for (const chat of chats) {
+    const rawJid = chat.id;
+    if (!rawJid || rawJid.endsWith('@g.us') || rawJid.endsWith('@broadcast') || rawJid.endsWith('@newsletter')) {
+      continue;
+    }
+
+    const clientPhone = rawJid.split('@')[0].replace(/\D/g, '');
+    if (!clientPhone || clientPhone.length < 8) continue;
+    if (lineOwnPhone && clientPhone === lineOwnPhone) continue;
+
+    // Check if human manager replied within the last 15 minutes
+    const lastHuman = humanActiveChats.get(clientPhone) || 0;
+    if (now - lastHuman < 15 * 60 * 1000) {
+      results.skipped++;
+      results.processedChats.push({ phone: clientPhone, action: 'skipped_human_active' });
+      continue;
+    }
+
+    // Determine the last message from client
+    let lastClientMessageText = '';
+    let isLastMsgFromMe = false;
+
+    const messages = accountInstance.messagesStore.get(rawJid) || [];
+    if (messages.length > 0) {
+      const lastMsg = messages[messages.length - 1];
+      isLastMsgFromMe = Boolean(lastMsg.fromMe);
+      if (!isLastMsgFromMe) {
+        lastClientMessageText = (lastMsg.body || '').trim();
+      }
+    } else if (chat.lastMessage) {
+      isLastMsgFromMe = Boolean(chat.lastMessage.fromMe);
+      if (!isLastMsgFromMe) {
+        lastClientMessageText = (chat.lastMessage.text || '').trim();
+      }
+    }
+
+    // If our bot or a human already sent the latest message, client is already answered!
+    if (isLastMsgFromMe) {
+      continue;
+    }
+
+    // Needs response if unreadCount > 0 or has unanswered incoming message
+    const hasUnread = (chat.unreadCount && chat.unreadCount > 0) || Boolean(lastClientMessageText);
+    if (!hasUnread || !lastClientMessageText) {
+      continue;
+    }
+
+    // Check if it's courtesy/closure (e.g. "ok merci")
+    if (isClosureOrNoReplyNeeded(lastClientMessageText)) {
+      results.skipped++;
+      chat.unreadCount = 0;
+      accountInstance.chatsStore.set(rawJid, { ...chat, unreadCount: 0 });
+      results.processedChats.push({ phone: clientPhone, action: 'skipped_closure', text: lastClientMessageText });
+      continue;
+    }
+
+    results.unreadFound++;
+
+    try {
+      console.log(`[AutoReply Unread Processor] Generating AI response for unread client +${clientPhone}: "${lastClientMessageText}"`);
+      const aiResult = await generateDalightAiResponse(clientPhone, lastClientMessageText);
+
+      if (!aiResult || !aiResult.text) {
+        results.skipped++;
+        continue;
+      }
+
+      const replyText = formatForWhatsApp(aiResult.text);
+
+      // Send the reply
+      await accountInstance.sendDirectChatMessage(rawJid, replyText);
+      results.repliesSent++;
+
+      // Update lead in Supabase
+      const leadStatus = aiResult.isBookingIntent ? 'reservation_en_cours' : (aiResult.isEscalation ? 'en_attente_responsable' : 'ia_en_cours');
+      await saveDalightLeadToSupabase(clientPhone, lastClientMessageText, replyText, leadStatus);
+
+      // Mark unread count as 0
+      chat.unreadCount = 0;
+      accountInstance.chatsStore.set(rawJid, { ...chat, unreadCount: 0 });
+
+      results.processedChats.push({
+        phone: clientPhone,
+        action: 'replied',
+        message: lastClientMessageText.slice(0, 40),
+        replyPreview: replyText.slice(0, 60)
+      });
+
+      // Pacing delay (2.5s) between chats to protect number
+      await new Promise(r => setTimeout(r, 2500));
+    } catch (chatErr) {
+      console.error(`[AutoReply Unread Processor] Error processing unread +${clientPhone}:`, chatErr.message);
+      results.errors++;
+      results.processedChats.push({ phone: clientPhone, action: 'error', error: chatErr.message });
+    }
+  }
+
+  return results;
 }
