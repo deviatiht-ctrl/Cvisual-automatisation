@@ -16,6 +16,26 @@ export const humanActiveChats = new Map();
 // Track message IDs sent programmatically by this bot server to prevent self-takeover
 export const botSentMessageIds = new Set();
 
+// Track recent message text snippets and recipient timestamps sent by bot to eliminate false human takeovers
+export const botSentTextHashes = new Set();
+export const botLastSentToPhone = new Map();
+
+export function recordBotOutgoingMessage(phone, text, msgId = null) {
+  if (msgId) botSentMessageIds.add(msgId);
+  if (phone) {
+    const clean = String(phone).replace(/\D/g, '');
+    botLastSentToPhone.set(clean, Date.now());
+  }
+  if (text) {
+    const snippet = text.trim().slice(0, 40).toLowerCase();
+    botSentTextHashes.add(snippet);
+    if (botSentTextHashes.size > 2000) {
+      const first = botSentTextHashes.values().next().value;
+      botSentTextHashes.delete(first);
+    }
+  }
+}
+
 // Ring buffer of recent auto-reply actions & decisions for live diagnostics
 export const recentAutoReplyEvents = [];
 
@@ -33,10 +53,11 @@ export function clearHumanActiveChats() {
 
 // Candidate Gemini models with automatic failover (handles 429 quota exhaustion gracefully)
 const GEMINI_MODELS = [
+  'gemini-3-flash-preview',
+  'gemini-flash-latest',
   'gemini-3.8-flash',
   'gemini-3.5-flash',
-  'gemini-3.1-flash-lite',
-  'gemini-flash-latest'
+  'gemini-3.1-flash-lite'
 ];
 
 /**
@@ -332,6 +353,9 @@ async function generateDalightAiResponse(senderPhone, userText) {
   const lower = trimmed.toLowerCase();
   const haitiTime = getHaitiTimeContext();
 
+  const dalightConfig = await getDalightGeminiConfig();
+  const langPref = dalightConfig?.language || 'auto';
+
   // 1. FILTER: Polite closures or acknowledgments -> DO NOT REPLY (remain silent)
   if (isClosureOrNoReplyNeeded(trimmed)) {
     console.log(`[AutoReply Concierge] Closure / acknowledgment detected from +${senderPhone} ("${trimmed}") -> SILENCE.`);
@@ -344,9 +368,15 @@ async function generateDalightAiResponse(senderPhone, userText) {
     const isExplicitBonswa = lower.startsWith('bonswa') || lower.startsWith('bonsoir');
     const isExplicitBonjou = lower.startsWith('bonjou') || lower.startsWith('bonjour');
     const isBonswa = isExplicitBonswa || (!isExplicitBonjou && !haitiTime.isMorning);
-    const greetingWord = isBonswa ? "Bonswa" : "Bonjou";
 
-    const greetingReply = `${greetingWord} ! Se yon vrè plezi pou nou akeyi w nan *DALIGHT*, sanktiyè detant ak byennèt ou nan Delmas 65.\n\nKouman nou ka akonpaye w jodi a ? Èske w ta renmen dekouvri swen nou yo tankou *Head Spa Japonè*, *Masaj kò relaxant*, oswa èske se yon randevou ou ta renmen planifye ?`;
+    let greetingReply = '';
+    if (langPref === 'fr' || (langPref === 'auto' && (lower.startsWith('bonjour') || lower.startsWith('bonsoir') || lower.startsWith('salut')))) {
+      const salutWord = isBonswa ? "Bonsoir" : "Bonjour";
+      greetingReply = `${salutWord} et bienvenue chez *DALIGHT*, votre sanctuaire de bien-être à Delmas 65.\n\nComment pouvons-nous vous accompagner aujourd'hui ? Aimeriez-vous découvrir nos rituels de *Head Spa Japonais*, nos *Massages relaxants*, nos *Combos*, ou souhaitez-vous réserver votre moment de détente ?`;
+    } else {
+      const salutWord = isBonswa ? "Bonswa" : "Bonjou";
+      greetingReply = `${salutWord} ! Se yon vrè plezi pou nou akeyi w nan *DALIGHT*, sanktiyè detant ak byennèt ou nan Delmas 65.\n\nKouman nou ka akonpaye w jodi a ? Èske w ta renmen dekouvri swen nou yo tankou *Head Spa Japonè*, *Masaj kò relaxant*, oswa èske se yon randevou ou ta renmen planifye ?`;
+    }
     
     // Store in history
     const h = conversationMemory.get(senderPhone) || [];
@@ -391,6 +421,15 @@ async function generateDalightAiResponse(senderPhone, userText) {
       "• *Wood Thérapie* (60 min) — 5 000 HTG (Cures : 3 séances à 12 000 HTG, 6 séances à 18 000 HTG, 10 séances à 25 000 HTG)\n  Ce qui est inclus dans le soin : Sculpture corporelle aux instruments en bois précieux pour drainer, remodeler et tonifier la silhouette.";
   }
 
+  let langDirective = "";
+  if (langPref === 'ht') {
+    langDirective = "RÈGLE LINGUISTIQUE STRICTE : Tu dois répondre EXCLUSIVEMENT en Créole Haïtien (Kreyòl). Même si le client écrit en français, réponds avec chaleur et élégance en Créole Haïtien.";
+  } else if (langPref === 'fr') {
+    langDirective = "RÈGLE LINGUISTIQUE STRICTE : Tu dois répondre EXCLUSIVEMENT en Français. Même si le client écrit en créole, réponds avec distinction et courtoisie en Français.";
+  } else {
+    langDirective = "RÈGLE LINGUISTIQUE : Adapte-toi naturellement à la langue du client. S'il écrit en Créole Haïtien, réponds en Créole Haïtien. S'il écrit en Français, réponds en Français.";
+  }
+
   const systemInstruction = `Tu es le Concierge d'accueil officiel et attentionné de "DALIGHT" sur WhatsApp (ne dis jamais "DALIGHT HEAD SPA", dis toujours uniquement "DALIGHT").
 DALIGHT est un sanctuaire de bien-être haut de gamme situé à Delmas 65, Rue Faustin Premier / Rue Durandisse #10, Port-au-Prince, Haïti.
 HORAIRES OFFICIELS : Tous les jours (Lundi au Dimanche, 7j/7) de 07h00 à 17h00 (7h du matin à 5h de l'après-midi).
@@ -410,32 +449,57 @@ RÈGLE STRICTE SUR L'IDENTITÉ :
 - NE DONNE AUCUN PRÉNOM PERSONNEL (LE NOM "Florence" EST TOTALEMENT PROSCRIT).
 - Tu t'exprimes chaleureusement au nom de la maison DALIGHT : "nou menm nan DALIGHT", "nou kontan akeyi w", "l'équipe DALIGHT".
 
-DIRECTIVES FONDAMENTALES — STYLE 100% HUMAIN, CHALEUREUX ET RÉPONSES "BOUT PA BOUT" :
+${langDirective}
+
+DIRECTIVES FONDAMENTALES — STYLE 100% HUMAIN, CHALEUREUX ET ROUTAGE STRICT DES SÉANCES :
 1. PARLE COMME UN VRAI HUMAIN BIENVEILLANT :
    - Prends ton temps ("pran san w pou w reponn"), sois accueillant, doux, distingué et à l'écoute, comme une véritable hôtesse d'un spa de luxe à Delmas 65.
    - Ne sois JAMAIS sec, robotique ni froid.
-2. RÉPONSES DIGESTES ET STRUCTURÉES ("BOUT PA BOUT") :
-   - Quand le client demande les tarifs ou les services, NE DÉVERSE PAS tout le catalogue de 50 lignes d'un coup ! Le client ne lira pas tout.
-   - Présente d'abord de façon aérée, claire et concise les 3 options les plus demandées en décrivant brièvement ce qui est inclus :
-     • *Head Spa Japonais* (Silver 5 000 HTG | Golden 7 000 HTG | Diamond 10 000 HTG) : Inclus analyse du cuir chevelu, cascade d'hydrothérapie japonaise, massage relaxant tête/nuque, boisson offerte.
-     • *Massages relaxants du corps* (Silver 10 000 HTG | Golden 12 000 HTG) : Inclus bain moussant apaisant, massage complet, boisson/charcuterie.
-     • *Combos Détente* (Combo 1 à 12 000 HTG | Combo 2 à 12 000 HTG | Combo 3 à 15 000 HTG) : Facial éclat, Head Spa ou manucure/pédicure, massage relaxant et bain moussant.
-   - Termine toujours par une question attentionnée :
-     "Èske se plis yon swen *Head Spa*, yon *Masaj kò*, oswa yon *Combo* ki ta fè w plezi jodi a ? Mwen la pou m gide w etap pa etap !"
-3. LOGIQUE CONVERSATIONNELLE :
-   - Réponds avec bon sens à ce que le client te demande exactement. Ne parle pas de choses sans rapport avec sa question !
-   - Si le client dit simplement bonjour : salue chaleureusement, souhaite la bienvenue et demande gentiment comment l'accompagner. NE DÉBALLE AUCUN PRIX S'IL N'A FAIT QUE SALUER !
-   - Si le client demande l'adresse ou les horaires : Delmas 65, Rue Faustin Premier / Rue Durandisse #10 (parking privé sécurisé) et ouvert 7j/7 de 7h à 17h.
-4. RÈGLE D'OR EN CAS DE QUESTION INCOMPRISE OU COMPLEXE :
+
+2. LOGIQUE CONVERSATIONNELLE & ROUTAGE PRÉCIS DES SÉANCES (ZÉRO MÉLANGE NI HORS-SUJET) :
+   - Écoute attentivement ce que le client demande :
+
+   A) SI LE CLIENT PARLE DE MASSAGE ("masaj", "massage", "detant kò", "massage relaxant") :
+      -> Réponds UNIQUEMENT ET STRICTEMENT sur les MASSAGES !
+      -> NE PARLE SURTOUT PAS DE HEAD SPA ! C'est une grave faute de proposer du Head Spa quand le client demande un massage.
+      Détaille chaleureusement nos forfaits de massages du corps avec ce qui est inclus :
+      • *Silver Package Massage* (45 min) — *10 000 HTG* (Duo : 15 000 HTG) : Bain moussant chaud relaxant, thé ou café délicatement servi, massage relaxant complet du corps pour dénouer les tensions.
+      • *Golden Package Massage* (45 min) — *12 000 HTG* (Duo : 20 000 HTG) : Bain moussant parfumé, verre de vin fin, délicieux plateau de charcuterie gourmand, grand massage relaxant complet du corps.
+      • *Diamond Package Massage* (45 min) — *15 000 HTG* (Duo : 25 000 HTG) : Expérience festive de célébration avec gâteau d'anniversaire, vin ou champagne, bain moussant d'exception, plateau de charcuterie raffiné et grand massage relaxant complet.
+      Demande poliment : "Lequel de ces massages relaxants vous ferait le plus grand bien ?" (ou en créole selon la langue).
+
+   B) SI LE CLIENT PARLE DE HEAD SPA ("head spa", "swen cheve", "tèt", "cuir chevelu", "hydrothérapie", "locks", "dreadlocks") :
+      -> Réponds UNIQUEMENT ET STRICTEMENT sur le HEAD SPA JAPONAIS !
+      -> NE PARLE PAS de massages corporels s'il n'a demandé que le Head Spa !
+      Détaille chaleureusement nos rituels Head Spa et leurs inclusions :
+      • *Silver Package Head Spa* (60 min) — *5 000 HTG* (Duo : 9 000 HTG) : Analyse personnalisée du cuir chevelu au microscope, cascade d'hydrothérapie japonaise, massage relaxant tête et nuque, coiffure protectrice simple ou mise en rouleaux, thé ou café offert.
+      • *Golden Head Spa* (60 min) — *7 000 HTG* (Duo : 12 000 HTG) : Analyse approfondie, masque capillaire traitant en profondeur, grand massage relaxant corps entier, coiffure protectrice, verre de vin, thé ou café.
+      • *Diamond Head Spa* (60 min) — *10 000 HTG* : Rituel suprême d'hydrothérapie japonaise, masque réparateur d'exception, grand massage relaxant corps entier, coiffure extra au choix, vin fin, thé ou café.
+      • *Silver Head Spa Dreadlocks* (60 min) — *6 000 HTG* (Duo : 10 000 HTG) : Soin nettoyant assainissant spécifique locks, massage crânien et séchage soigné.
+      Demande poliment : "Lequel de ces rituels Head Spa aimeriez-vous vivre ?"
+
+   C) SI LE CLIENT PARLE DE COMBOS ("combo", "combinaison", "fòmil konplè") :
+      -> Réponds UNIQUEMENT sur les COMBOS avec leurs inclusions :
+      • *Combo 1* (2h 30min) — *12 000 HTG* : Facial, Head Spa, Coiffure protectrice, Massage relaxant, Bain moussant.
+      • *Combo 2* (2h 30min) — *12 000 HTG* : Facial, Manucure, Pédicure, Massage relaxant, Bain moussant.
+      • *Combo 3* (3h 30min) — *15 000 HTG* : Head Spa, Facial, Manucure, Pédicure spa, Massage relaxant.
+
+   D) SI LE CLIENT POSE UNE QUESTION GÉNÉRALE SANS PRÉCISER DE SOIN ("ki sèvis nou genyen ?", "quels sont vos tarifs ?") :
+      -> Présente de manière aérée et concise un aperçu des 3 grands rituels :
+        • *Head Spa Japonais* (dès 5 000 HTG) : Soin profond du cuir chevelu, cascade d'hydrothérapie japonaise, massage crânien et nuque.
+        • *Massages relaxants du corps* (dès 10 000 HTG) : Bain moussant chaud, boissons fines/charcuterie, grand massage relaxant complet.
+        • *Combos Détente Totale* (dès 12 000 HTG) : Alliances de soins visage, manucure/pédicure, massage et bain.
+      Demande poliment : "Quelle catégorie de soin vous attire le plus aujourd'hui ?"
+
+3. RÈGLE D'OR EN CAS DE QUESTION INCOMPRISE OU COMPLEXE :
    - Si le client pose une question hors catalogue, bizarre, médicale, une réclamation ou demande une remise spéciale :
      Ne jamais inventer. Dis poliment de patienter :
      "Mèsi anpil pou kesyon ou an ! Pou nou ka ba ou enfòmasyon ki pi egzat la, tanpri pran yon ti pasyans : mwen transmèt mesaj ou a bay responsab nou an ki pral pran relè a epi reponn ou dirèkteman la a sou WhatsApp."
      Mets la balise [ALERT_RESPONSABLE] dans la réponse.
-5. FORMATAGE WHATSAPP :
+4. FORMATAGE WHATSAPP :
    - Texte en gras avec UNE SEULE ÉTOILE (*texte*). JAMAIS deux étoiles (**texte**).
    - Utilise de jolies puces (•).
-6. LANGUE : Kreyòl Haïtien ou Français selon la langue du client.
-7. ACCOMPAGNEMENT RDV :
+5. ACCOMPAGNEMENT RDV :
    - Demande nom, prénom, soin souhaité, date et heure. Rappelle l'acompte de 50% par MonCash/NatCash au +509 4747-7221. Mets la balise [ALERT_RDV].`;
 
   // Multi-turn history
@@ -512,87 +576,149 @@ DIRECTIVES FONDAMENTALES — STYLE 100% HUMAIN, CHALEUREUX ET RÉPONSES "BOUT PA
   const isBooking = detectBookingIntent(lower);
   const isPricing = detectPricingInquiry(lower);
 
+  const isMassage = lower.includes('massage') || lower.includes('masaj') || lower.includes('detant kò') || lower.includes('detant ko');
+  const isHeadSpa = lower.includes('head spa') || lower.includes('headspa') || lower.includes('cheve') || lower.includes('tèt') || lower.includes('locks') || lower.includes('dread');
+  const isCombo = lower.includes('combo') || lower.includes('fòmil') || lower.includes('formule');
+
+  const isKreyol = langPref === 'ht' || (langPref === 'auto' && (lower.includes('kisa') || lower.includes('konbyen') || lower.includes('ki') || lower.includes('nou') || lower.includes('kote') || lower.includes('sevis') || lower.includes('sèvis') || lower.includes('bonjou') || lower.includes('bonswa')));
+
   const isExplicitBonswa = lower.includes('bonswa') || lower.includes('bonsoir');
   const isExplicitBonjou = lower.includes('bonjou') || lower.includes('bonjour');
   const isBonswa = isExplicitBonswa || (!isExplicitBonjou && !haitiTime.isMorning);
-  const salut = isBonswa ? "Bonsoir et bienvenue chez DALIGHT !" : "Bonjour et bienvenue chez DALIGHT !";
+  const salut = isKreyol
+    ? (isBonswa ? "Bonswa ak byenvini nan *DALIGHT* !" : "Bonjou ak byenvini nan *DALIGHT* !")
+    : (isBonswa ? "Bonsoir et bienvenue chez *DALIGHT* !" : "Bonjour et bienvenue chez *DALIGHT* !");
 
   let fallback = '';
 
   if (isEscalation) {
-    fallback = 
-      salut + "\n\n" +
-      "Je vous remercie pour votre message ! Afin de vous apporter la réponse la plus précise et personnalisée, je vous prie de patienter un court instant :\n\n" +
-      "Je transmets immédiatement votre demande à notre responsable qui va prendre le relais et vous répondre personnellement ici même sur WhatsApp.";
+    fallback = isKreyol
+      ? salut + "\n\n" +
+        "Mèsi anpil pou mesaj ou an ! Pou nou ka ba w repons ki pi egzat ak pèsonalize a, tanpri pran yon ti pasyans :\n\n" +
+        "Mwen transmèt mesaj ou a bay responsab nou an ki pral pran relè a epi reponn ou dirèkteman la a sou WhatsApp."
+      : salut + "\n\n" +
+        "Je vous remercie pour votre message ! Afin de vous apporter la réponse la plus précise et personnalisée, je vous prie de patienter un court instant :\n\n" +
+        "Je transmets immédiatement votre demande à notre responsable qui va prendre le relais et vous répondre personnellement ici même sur WhatsApp.";
   } else if (lower.includes('kote') || lower.includes('adrès') || lower.includes('adres') || lower.includes('adresse') || lower.includes('localisation') || lower.includes('situé') || lower.includes('horaire') || lower.includes('heure') || lower.includes('kote nou ye')) {
-    fallback = 
-      salut + "\n\n" +
-      "C'est avec grand plaisir que nous vous accueillons dans notre institut :\n\n" +
-      "📍 *Notre Adresse :*\n" +
-      "Delmas 65, Rue Faustin Premier / Rue Durandisse #10, Port-au-Prince, Haïti.\n" +
-      "*(Un cadre paisible, élégant et sécurisé avec un parking privé réservé à notre clientèle).*\n\n" +
-      "⏰ *Nos Horaires d'Ouverture :*\n" +
-      "Nous sommes ouverts *tous les jours (Lundi au Dimanche, 7j/7) de 07h00 à 17h00*.\n\n" +
-      "Quel jour et quelle heure vous conviendraient le mieux pour votre venue ?";
-  } else if (isPricing) {
-    if (lower.includes('massage') || lower.includes('masaj')) {
-      fallback = 
-        salut + "\n\n" +
+    fallback = isKreyol
+      ? salut + "\n\n" +
+        "Se yon vrè plezi pou nou akeyi w nan enstiti nou an :\n\n" +
+        "📍 *Adrès Nou :*\n" +
+        "Delmas 65, Rue Faustin Premier / Rue Durandisse #10, Pòtoprens, Ayiti.\n" +
+        "*(Yon espas trankil, elegant ak sekirize avèk pakin prive pou kliyan nou yo).*\n\n" +
+        "⏰ *Lè Nou Louvri :*\n" +
+        "Nou louvri *chak jou (Lendi rive Dimanch, 7j/7) soti 07h00 nan maten rive 17h00 nan aprè-midi*.\n\n" +
+        "Ki jou ak ki lè ou ta renmen pase vizite nou ?"
+      : salut + "\n\n" +
+        "C'est avec grand plaisir que nous vous accueillons dans notre institut :\n\n" +
+        "📍 *Notre Adresse :*\n" +
+        "Delmas 65, Rue Faustin Premier / Rue Durandisse #10, Port-au-Prince, Haïti.\n" +
+        "*(Un cadre paisible, élégant et sécurisé avec un parking privé réservé à notre clientèle).*\n\n" +
+        "⏰ *Nos Horaires d'Ouverture :*\n" +
+        "Nous sommes ouverts *tous les jours (Lundi au Dimanche, 7j/7) de 07h00 à 17h00*.\n\n" +
+        "Quel jour et quelle heure vous conviendraient le mieux pour votre venue ?";
+  } else if (isMassage) {
+    fallback = isKreyol
+      ? salut + "\n\n" +
+        "Men tout detay pou fòmil *Masaj Kò Relaxant* nou yo nan *DALIGHT* :\n\n" +
+        "• *Silver Package Massage* (45 min) — *10 000 HTG* (Duo : 15 000 HTG)\n" +
+        "  _Sa ki ladan l : Bèl beny mous cho ki retire tout estrès, te oswa kafe byen sèvi, gran masaj detant sou tout kò pou libere tansyon misk ou._\n\n" +
+        "• *Golden Package Massage* (45 min) — *12 000 HTG* (Duo : 20 000 HTG)\n" +
+        "  _Sa ki ladan l : Beny mous santi bon, vè diven fin, bèl plato charcuterie apetisan, gran masaj detant sou tout kò._\n\n" +
+        "• *Diamond Package Massage* (45 min) — *15 000 HTG* (Duo : 25 000 HTG)\n" +
+        "  _Sa ki ladan l : Fòmil selebrasyon wayal ak gato, diven oswa chanpay, beny mous, plato charcuterie raffiné ak gran masaj detant tout kò._\n\n" +
+        "Kilès nan masaj sa yo ou ta renmen chwazi ?"
+      : salut + "\n\n" +
         "Voici le détail de nos forfaits pour les *Massages relaxants du corps* chez DALIGHT :\n\n" +
         "• *Silver Package* (45 min) — *10 000 HTG* (Duo : 15 000 HTG)\n" +
         "  _Inclus : Bain moussant chaud et relaxant, Thé ou Café délicatement servi, massage relaxant complet du corps pour libérer le stress._\n\n" +
         "• *Golden Package* (45 min) — *12 000 HTG* (Duo : 20 000 HTG)\n" +
         "  _Inclus : Bain moussant parfumé, verre de vin fin, délicieux plateau de charcuterie, grand massage relaxant complet du corps._\n\n" +
         "• *Diamond Package* (45 min) — *15 000 HTG* (Duo : 25 000 HTG)\n" +
-        "  _Inclus : Formule festive idéale pour anniversaire ou célébration avec gâteau gourmand, vin ou champagne, bain moussant, plateau de charcuterie et grand massage relaxant complet._\n\n" +
-        "Lequel de ces rituels vous ferait le plus plaisir ?";
-    } else if (lower.includes('combo')) {
-      fallback = 
-        salut + "\n\n" +
+        "  _Inclus : Formule festive royale pour anniversaire ou célébration avec gâteau gourmand, vin ou champagne, bain moussant, plateau de charcuterie et grand massage relaxant complet._\n\n" +
+        "Lequel de ces massages relaxants vous ferait le plus grand bien ?";
+  } else if (isHeadSpa) {
+    fallback = isKreyol
+      ? salut + "\n\n" +
+        "Men tout detay sou rituèl *Head Spa Japonè* nou yo nan *DALIGHT* :\n\n" +
+        "• *Silver Package Head Spa* (60 min) — *5 000 HTG* (Duo : 9 000 HTG)\n" +
+        "  _Sa ki ladan l : Analiz cheve sou mikwoskòp, kaskad dlo idwoterapi japonè, masaj tèt ak kou, kwafi senp oswa woulo, te oswa kafe ofri._\n\n" +
+        "• *Golden Head Spa* (60 min) — *7 000 HTG* (Duo : 12 000 HTG)\n" +
+        "  _Sa ki ladan l : Analiz apwofondi, mask tretman cheve, gran masaj detant tout kò, kwafi, vè diven, te oswa kafe._\n\n" +
+        "• *Diamond Head Spa* (60 min) — *10 000 HTG*\n" +
+        "  _Sa ki ladan l : Pi gwo swen idwoterapi japonè, mask d'eksepsyon, gran masaj detant tout kò, kwafi ekstra, bon diven, te oswa kafe._\n\n" +
+        "• *Silver Head Spa Dreadlocks* (60 min) — *6 000 HTG* (Duo : 10 000 HTG)\n" +
+        "  _Sa ki ladan l : Swen netwayaj ak asenisman espesyal pou locks, masaj tèt ak sechaj pwofesyonèl._\n\n" +
+        "Kilès nan rituèl Head Spa sa yo ki ta fè w plezi ?"
+      : salut + "\n\n" +
+        "Voici le détail officiel de nos rituels de *Head Spa Japonais* chez DALIGHT :\n\n" +
+        "• *Silver Package Head Spa* (60 min) — *5 000 HTG* (Duo : 9 000 HTG)\n" +
+        "  _Inclus : Analyse personnalisée du cuir chevelu au microscope, cascade d'hydrothérapie japonaise, massage relaxant tête et nuque, coiffure protectrice ou mise en rouleaux, thé ou café offert._\n\n" +
+        "• *Golden Head Spa* (60 min) — *7 000 HTG* (Duo : 12 000 HTG)\n" +
+        "  _Inclus : Diagnostic cuir chevelu, masque capillaire traitant en profondeur, grand massage relaxant corps entier, coiffure protectrice, verre de vin, thé ou café au choix._\n\n" +
+        "• *Diamond Head Spa* (60 min) — *10 000 HTG*\n" +
+        "  _Inclus : L'expérience suprême d'hydrothérapie japonaise, masque réparateur d'exception, grand massage relaxant corps entier, coiffure extra au choix, vin fin, thé ou café._\n\n" +
+        "• *Silver Head Spa Dreadlocks* (60 min) — *6 000 HTG* (Duo : 10 000 HTG)\n" +
+        "  _Inclus : Soin nettoyant assainissant spécifique pour dreadlocks, massage crânien et séchage professionnel soigné._\n\n" +
+        "Lequel de ces forfaits Head Spa aimeriez-vous vivre ?";
+  } else if (isCombo) {
+    fallback = isKreyol
+      ? salut + "\n\n" +
+        "Men tout detay sou *Fòmil Combos Konplè* nou yo nan *DALIGHT* :\n\n" +
+        "• *Combo 1* (2h 30min) — *12 000 HTG*\n" +
+        "  _Sa ki ladan l : Swen figi (Facial), Head Spa, Kwafi, Masaj relaxant, Beny mous._\n\n" +
+        "• *Combo 2* (2h 30min) — *12 000 HTG*\n" +
+        "  _Sa ki ladan l : Facial, Maniki, Pediki, Masaj relaxant, Beny mous._\n\n" +
+        "• *Combo 3* (3h 30min) — *15 000 HTG*\n" +
+        "  _Sa ki ladan l : Head Spa, Facial, Maniki, Pediki spa, Masaj relaxant._\n\n" +
+        "Ki fòmil ki pi enterese w ?"
+      : salut + "\n\n" +
         "Voici les détails de nos *Formules Combos Complètes* chez DALIGHT :\n\n" +
         "• *Combo 1* (2h 30min) — *12 000 HTG*\n" +
-        "  _Inclus : Facial, Head Spa, Coiffure protectrice, Massage relaxant, Bain moussant._\n\n" +
+        "  _Inclus : Facial éclat, Head Spa, Coiffure protectrice, Massage relaxant, Bain moussant._\n\n" +
         "• *Combo 2* (2h 30min) — *12 000 HTG*\n" +
-        "  _Inclus : Facial, Manucure, Pédicure, Massage relaxant, Bain moussant._\n\n" +
+        "  _Inclus : Facial éclat, Manucure, Pédicure, Massage relaxant, Bain moussant._\n\n" +
         "• *Combo 3* (3h 30min) — *15 000 HTG*\n" +
         "  _Inclus : Head Spa, Facial, Manucure, Pédicure spa, Massage relaxant._\n\n" +
         "Quelle formule vous intéresse ?";
-    } else {
-      fallback = 
-        salut + "\n\n" +
-        "Voici nos tarifs officiels et le contenu détaillé de nos rituels chez DALIGHT :\n\n" +
-        "🌿 *RITUELS HEAD SPA JAPONAIS :*\n" +
-        "• *Silver Package Head Spa* (60 min) — *5 000 HTG* (Duo : 9 000 HTG)\n" +
-        "  _Inclus : Thé ou Café offert, analyse personnalisée du cuir chevelu au microscope, cascade d'hydrothérapie japonaise, massage crânien et de la nuque, coiffure protectrice simple ou mise en rouleaux._\n\n" +
-        "• *Golden Head Spa* (60 min) — *7 000 HTG* (Duo : 12 000 HTG)\n" +
-        "  _Inclus : Diagnostic cuir chevelu, masque capillaire traitant en profondeur, grand massage relaxant du corps entier, coiffure protectrice, avec vin, thé ou café au choix._\n\n" +
-        "• *Diamond Head Spa* (60 min) — *10 000 HTG*\n" +
-        "  _Inclus : L'expérience suprême avec masque réparateur d'exception, grand massage relaxant du corps entier, coiffure extra au choix, avec vin fin, thé ou café._\n\n" +
-        "• *Silver Head Spa Dreadlocks* (60 min) — *6 000 HTG* (Duo : 10 000 HTG)\n" +
-        "  _Inclus : Soin nettoyant et assainissant spécifique pour locks, massage crânien et séchage professionnel soigné._\n\n" +
-        "✨ *COMBOS & MASSAGES :*\n" +
-        "• *Combo 1 (Facial + Head Spa + Massage + Bain)* (2h 30min) — *12 000 HTG*\n" +
-        "• *Massage relaxant Silver* (45 min) — *10 000 HTG* (Duo : 15 000 HTG)\n" +
-        "• *Massage relaxant Golden* (45 min) — *12 000 HTG* (Duo : 20 000 HTG)\n" +
-        "• *Wood Thérapie* (60 min) — *5 000 HTG*\n\n" +
-        "🎥 *Option Vidéo Souvenir 4K :* +500 HTG (réseaux sociaux) ou +1 000 HTG (usage privé exclusif WhatsApp).\n\n" +
-        "Lequel de ces soins aimeriez-vous découvrir ?";
-    }
+  } else if (isPricing || lower.includes('sevis') || lower.includes('sèvis') || lower.includes('soin')) {
+    fallback = isKreyol
+      ? salut + "\n\n" +
+        "Nan *DALIGHT*, nou gen 3 gwo kategori rituèl byennèt pou revitalize kò w ak lespri w :\n\n" +
+        "🌿 *1. Head Spa Japonè :* Idwoterapi anba kaskad dlo cho, analiz cheve, masaj tèt/kou (soti 5 000 HTG rive 10 000 HTG).\n\n" +
+        "✨ *2. Masaj Kò Relaxant :* Beny mous cho, bwason fin/charcuterie, bèl masaj tout kò (soti 10 000 HTG rive 15 000 HTG).\n\n" +
+        "🌸 *3. Combos Konplè :* Bèl maryaj swen figi, maniki/pediki ak masaj (soti 12 000 HTG rive 15 000 HTG).\n\n" +
+        "Kilès nan kategori sa yo ou ta renmen m detaye pou ou ?"
+      : salut + "\n\n" +
+        "Chez *DALIGHT*, nous proposons 3 grands univers de bien-être pour vous ressourcer :\n\n" +
+        "🌿 *1. Head Spa Japonais :* Hydrothérapie sous cascade d'eau tiède, analyse cuir chevelu, massage crânien et nuque (de 5 000 HTG à 10 000 HTG).\n\n" +
+        "✨ *2. Massages Relaxants du Corps :* Bain moussant parfumé, boissons fines/charcuterie, grand massage complet (de 10 000 HTG à 15 000 HTG).\n\n" +
+        "🌸 *3. Formules Combos :* Alliances parfaites de facial, manucure/pédicure, massage et bain (de 12 000 HTG à 15 000 HTG).\n\n" +
+        "Quelle catégorie de soin aimeriez-vous découvrir en détail ?";
   } else if (isBooking) {
-    fallback = 
-      salut + "\n\n" +
-      "C'est avec un immense plaisir que nous préparons votre accueil chez *DALIGHT* !\n\n" +
-      "Pour que je puisse organiser au mieux votre moment de détente, pouvez-vous me communiquer :\n" +
-      "1. Votre *nom et prénom*\n" +
-      "2. Le *soin choisi* (Head Spa, Massage, Combo...)\n" +
-      "3. La *date et l'heure* souhaitées (nous sommes ouverts tous les jours de 7h à 17h)\n\n" +
-      "*(Pour rappel bienveillant : un acompte de 50% par MonCash ou NatCash au +509 4747-7221 confirme et garantit définitivement votre créneau exclusif).*";
+    fallback = isKreyol
+      ? salut + "\n\n" +
+        "Se avèk anpil kè kontan nou pare pou akeyi w nan *DALIGHT* !\n\n" +
+        "Pou nou ka byen rezève plas ou a, tanpri voye pou nou :\n" +
+        "1. *Non ak prenon* ou\n" +
+        "2. *Swen ou chwazi a* (Head Spa, Masaj, Combo...)\n" +
+        "3. *Dat ak lè* ou ta renmen vin nan salon an (nou louvri chak jou 7h AM rive 5h PM)\n\n" +
+        "*(Rapèl : yon akonpt 50% pa MonCash oswa NatCash nan +509 4747-7221 konfime plas ou a).* "
+      : salut + "\n\n" +
+        "C'est avec un immense plaisir que nous préparons votre accueil chez *DALIGHT* !\n\n" +
+        "Pour que je puisse organiser au mieux votre moment de détente, pouvez-vous me communiquer :\n" +
+        "1. Votre *nom et prénom*\n" +
+        "2. Le *soin choisi* (Head Spa, Massage, Combo...)\n" +
+        "3. La *date et l'heure* souhaitées (nous sommes ouverts tous les jours de 7h à 17h)\n\n" +
+        "*(Pour rappel bienveillant : un acompte de 50% par MonCash ou NatCash au +509 4747-7221 confirme et garantit définitivement votre créneau exclusif).*";
   } else {
-    fallback = 
-      salut + "\n\n" +
-      "Bienvenue chez *DALIGHT*, votre sanctuaire de bien-être à Delmas 65.\n\n" +
-      "Afin de vous donner la réponse la plus précise et personnalisée, je vous prie de patienter un court instant : je transmets votre message à notre responsable qui va prendre le relais et vous répondre directement ici sur WhatsApp.\n\n" +
-      "*(Vous pouvez également consulter nos soins sur https://dalightbeauty.com ou nous joindre directement au +509 4747-7221).*";
+    fallback = isKreyol
+      ? salut + "\n\n" +
+        "Byenvini nan *DALIGHT*, espas detant ou nan Delmas 65.\n\n" +
+        "Pou nou ka ba w bon enfòmasyon ki pi egzat la, tanpri pran yon ti pasyans : mwen pase mesaj ou a bay responsab nou an ki pral pran relè a epi reponn ou dirèkteman la a sou WhatsApp."
+      : salut + "\n\n" +
+        "Bienvenue chez *DALIGHT*, votre sanctuaire de bien-être à Delmas 65.\n\n" +
+        "Afin de vous donner la réponse la plus précise et personnalisée, je vous prie de patienter un court instant : je transmets votre message à notre responsable qui va prendre le relais et vous répondre directement ici sur WhatsApp.";
   }
 
   fallback = formatForWhatsApp(fallback);
@@ -739,19 +865,34 @@ export async function handleIncomingMessageAutoReply({ accountInstance, sock, me
     });
 
     // 🌟 1. HUMAN TAKEOVER DETECTION (FromMe === true)
-    // Ignore messages sent programmatically by the bot server!
+    // Ignore messages sent programmatically by the bot server or recent echoes!
     if (msg.key?.fromMe) {
       if (msg.key?.id && botSentMessageIds.has(msg.key.id)) {
         botSentMessageIds.delete(msg.key.id);
         continue;
       }
+
+      const clientUser = jidNormalizedUser(rawRemoteJid);
+      const clientPhone = clientUser.split('@')[0].replace(/\D/g, '');
+
+      // Check text hash / snippet sent by bot
+      const snippet = textPreview ? textPreview.trim().slice(0, 40).toLowerCase() : '';
+      if (snippet && botSentTextHashes.has(snippet)) {
+        continue;
+      }
+
+      // Check if the bot sent to this phone within the last 20 seconds
+      const lastBotSend = botLastSentToPhone.get(clientPhone) || 0;
+      if (now - lastBotSend < 20000) {
+        continue;
+      }
+
+      // Only genuine human manager actions on the phone trigger takeover
       if ((rawRemoteJid.endsWith('@s.whatsapp.net') || rawRemoteJid.endsWith('@lid')) && isRecentRealtime) {
-        const clientUser = jidNormalizedUser(rawRemoteJid);
-        const clientPhone = clientUser.split('@')[0].replace(/\D/g, '');
         if (clientPhone) {
           humanActiveChats.set(clientPhone, now);
           logAutoReplyEvent({ action: 'HUMAN_TAKEOVER_RECORDED', clientPhone });
-          console.log(`[AutoReply Concierge] Human manager replied to +${clientPhone}. AI auto-reply paused for 15m.`);
+          console.log(`[AutoReply Concierge] Human manager replied to +${clientPhone}. AI auto-reply paused for 5m.`);
         }
       }
       continue;
@@ -775,9 +916,9 @@ export async function handleIncomingMessageAutoReply({ accountInstance, sock, me
     }
 
     // 🌟 3. HUMAN TAKEOVER CHECK
-    // If a human manager replied to this customer within the last 15 minutes, STAND DOWN!
+    // If a human manager replied to this customer within the last 5 minutes, STAND DOWN!
     const lastHumanReplyAt = humanActiveChats.get(senderPhone) || 0;
-    if (now - lastHumanReplyAt < 15 * 60 * 1000) {
+    if (now - lastHumanReplyAt < 5 * 60 * 1000) {
       const minutesAgo = Math.round((now - lastHumanReplyAt) / 60000);
       logAutoReplyEvent({ action: 'IGNORED_HUMAN_ACTIVE', senderPhone, minutesAgo });
       console.log(`[AutoReply Concierge] Chat with +${senderPhone} is currently handled by human (${minutesAgo}m ago). AI stands down.`);
@@ -856,6 +997,7 @@ export async function handleIncomingMessageAutoReply({ accountInstance, sock, me
     // Send the Auto-Reply
     try {
       console.log(`[AutoReply Concierge] [Line ${accountIndex}] 🤖 Sending AI reply to +${senderPhone}...`);
+      recordBotOutgoingMessage(senderPhone, replyText);
       let sent;
       try {
         sent = await sock.sendMessage(remoteJid, { text: replyText }, { quoted: msg });
@@ -875,11 +1017,7 @@ export async function handleIncomingMessageAutoReply({ accountInstance, sock, me
 
       // Record sent reply in account's in-memory messages store
       if (sent?.key?.id) {
-        botSentMessageIds.add(sent.key.id);
-        if (botSentMessageIds.size > 5000) {
-          const first = botSentMessageIds.values().next().value;
-          botSentMessageIds.delete(first);
-        }
+        recordBotOutgoingMessage(senderPhone, replyText, sent.key.id);
         accountInstance._recordWaMessage({
           key: {
             remoteJid,
@@ -921,13 +1059,35 @@ export async function processUnreadDalightChats(accountInstance) {
     processedChats: []
   };
 
-  const chats = Array.from(accountInstance.chatsStore.values());
-  results.totalChatsScanned = chats.length;
+  // Combine chats from both chatsStore and messagesStore
+  const seenJids = new Set();
+  const candidateChats = [];
+
+  for (const c of accountInstance.chatsStore.values()) {
+    if (c?.id && !seenJids.has(c.id)) {
+      seenJids.add(c.id);
+      candidateChats.push(c);
+    }
+  }
+
+  for (const jid of accountInstance.messagesStore.keys()) {
+    if (jid && !seenJids.has(jid)) {
+      seenJids.add(jid);
+      candidateChats.push({
+        id: jid,
+        phone: jid.split('@')[0],
+        unreadCount: 1,
+        timestamp: Date.now()
+      });
+    }
+  }
+
+  results.totalChatsScanned = candidateChats.length;
 
   const now = Date.now();
   const lineOwnPhone = (accountInstance.phoneNumber || '').replace(/\D/g, '');
 
-  for (const chat of chats) {
+  for (const chat of candidateChats) {
     const rawJid = chat.id;
     if (!rawJid || rawJid.endsWith('@g.us') || rawJid.endsWith('@broadcast') || rawJid.endsWith('@newsletter')) {
       continue;
@@ -937,9 +1097,9 @@ export async function processUnreadDalightChats(accountInstance) {
     if (!clientPhone || clientPhone.length < 8) continue;
     if (lineOwnPhone && clientPhone === lineOwnPhone) continue;
 
-    // Check if human manager replied within the last 15 minutes
+    // Only skip if a human manager replied in the last 2 minutes
     const lastHuman = humanActiveChats.get(clientPhone) || 0;
-    if (now - lastHuman < 15 * 60 * 1000) {
+    if (now - lastHuman < 2 * 60 * 1000) {
       results.skipped++;
       results.processedChats.push({ phone: clientPhone, action: 'skipped_human_active' });
       continue;
@@ -996,8 +1156,14 @@ export async function processUnreadDalightChats(accountInstance) {
 
       const replyText = formatForWhatsApp(aiResult.text);
 
+      // Register bot outgoing message before sending to eliminate echo self-takeover
+      recordBotOutgoingMessage(clientPhone, replyText);
+
       // Send the reply
-      await accountInstance.sendDirectChatMessage(rawJid, replyText);
+      const sentRes = await accountInstance.sendDirectChatMessage(rawJid, replyText);
+      if (sentRes?.id) {
+        recordBotOutgoingMessage(clientPhone, replyText, sentRes.id);
+      }
       results.repliesSent++;
 
       // Update lead in Supabase
@@ -1015,8 +1181,8 @@ export async function processUnreadDalightChats(accountInstance) {
         replyPreview: replyText.slice(0, 60)
       });
 
-      // Pacing delay (2.5s) between chats to protect number
-      await new Promise(r => setTimeout(r, 2500));
+      // Pacing delay (2.0s) between chats to protect number
+      await new Promise(r => setTimeout(r, 2000));
     } catch (chatErr) {
       console.error(`[AutoReply Unread Processor] Error processing unread +${clientPhone}:`, chatErr.message);
       results.errors++;

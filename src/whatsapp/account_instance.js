@@ -19,7 +19,7 @@ import { db } from '../database.js';
 import { config } from '../config.js';
 import { applySpintaxAndHashShield } from '../shield.js';
 import { sessionStore } from './session_store.js';
-import { handleIncomingMessageAutoReply, botSentMessageIds } from './auto_reply_engine.js';
+import { handleIncomingMessageAutoReply, botSentMessageIds, recordBotOutgoingMessage } from './auto_reply_engine.js';
 
 const silentPinoLogger = pino({ level: 'silent' });
 const FALLBACK_WA_VERSION = [2, 3000, 1054146148];
@@ -1042,7 +1042,11 @@ export class WhatsAppAccountInstance extends EventEmitter {
       await new Promise(r => setTimeout(r, 900));
       await sock.sendPresenceUpdate('paused', cid).catch(() => {});
 
+      recordBotOutgoingMessage(cid, cleanText);
       const sent = await sock.sendMessage(cid, { text: cleanText });
+      if (sent?.key?.id) {
+        recordBotOutgoingMessage(cid, cleanText, sent.key.id);
+      }
       this.lastSentAt = Date.now();
       return {
         id: sent?.key?.id || String(Date.now()),
