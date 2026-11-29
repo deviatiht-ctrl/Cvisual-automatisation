@@ -997,8 +997,10 @@ router.get('/accounts/:index/qr', requireAccountAccess, async (req, res) => {
     const dbAcc = await db.getAccountByIndex(index);
     let liveAcc = clusterManager.getAccount(index);
 
-    if (!liveAcc && dbAcc && dbAcc.is_enabled !== false) {
-      liveAcc = await clusterManager.registerAndStartAccount(index, dbAcc.label, { userTriggered: true });
+    if (dbAcc && dbAcc.is_enabled !== false) {
+      if (!liveAcc || (!liveAcc.isReady() && !liveAcc.isInitializing && liveAcc.status !== 'SCAN_QR')) {
+        liveAcc = await clusterManager.registerAndStartAccount(index, dbAcc.label, { userTriggered: true });
+      }
     }
 
     if (!dbAcc && !liveAcc) {
