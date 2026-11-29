@@ -219,3 +219,62 @@ export async function requireAdmin(req, res, next) {
     res.status(500).json({ ok: false, code: 'ADMIN_AUTH_ERROR', error: 'Internal admin auth error' });
   }
 }
+
+/**
+ * Authorizes either a platform Admin OR an active Tenant accessing their assigned account line.
+ */
+export async function requireAccountAccess(req, res, next) {
+  try {
+    const adminSecret = String(req.headers['x-admin-key'] || '').trim();
+    if (adminSecret) {
+      const matchesConfiguredSecret =
+        Boolean(config.adminApiSecret) && timingSafeEqualStr(adminSecret, config.adminApiSecret);
+      const matchesServiceKey =
+        Boolean(config.supabase.serviceRoleKey) &&
+        timingSafeEqualStr(adminSecret, config.supabase.serviceRoleKey);
+
+      if (matchesConfiguredSecret || matchesServiceKey) {
+        req.isAdmin = true;
+        req.adminEmail = config.adminEmails[0] || 'admin@cvisual.local';
+        return next();
+      }
+    }
+
+    const token = extractBearerOrApiKey(req);
+    if (token) {
+      if (token.startsWith('cv_live_')) {
+        const tenant = await db.getTenantByApiKey(token);
+        if (tenant && tenant.is_active) {
+          req.tenant = tenant;
+          req.isAdmin = Boolean(tenant.email && isAdminEmail(tenant.email));
+          return next();
+        }
+      } else {
+        const cvisualUser = await verifyCvisualSupabaseJwt(token);
+        if (cvisualUser && isAdminEmail(cvisualUser.email)) {
+          req.isAdmin = true;
+          req.user = cvisualUser;
+          req.adminEmail = cvisualUser.email.trim().toLowerCase();
+          return next();
+        }
+
+        const securgymAdmin = await verifySecurgymSupabaseJwt(token);
+        if (securgymAdmin?.isPlatformAdmin && securgymAdmin.user?.email) {
+          req.isAdmin = true;
+          req.user = securgymAdmin.user;
+          req.adminEmail = securgymAdmin.user.email.trim().toLowerCase();
+          return next();
+        }
+      }
+    }
+
+    return res.status(403).json({
+      ok: false,
+      code: 'AUTH_FORBIDDEN',
+      error: 'Access denied. Valid account authorization required.'
+    });
+  } catch (err) {
+    console.error('[Account Auth Error]:', err);
+    res.status(500).json({ ok: false, code: 'AUTH_ERROR', error: 'Internal account auth error' });
+  }
+}

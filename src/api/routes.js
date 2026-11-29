@@ -15,6 +15,7 @@ import {
   extractBearerOrApiKey,
   isAdminEmail,
   requireAdmin,
+  requireAccountAccess,
   verifyCvisualSupabaseJwt
 } from './middleware.js';
 import { applySpintaxAndHashShield } from '../shield.js';
@@ -990,7 +991,7 @@ router.get('/accounts', requireAdmin, async (req, res) => {
   }
 });
 
-router.get('/accounts/:index/qr', requireAdmin, async (req, res) => {
+router.get('/accounts/:index/qr', requireAccountAccess, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
     const dbAcc = await db.getAccountByIndex(index);
@@ -1020,7 +1021,7 @@ router.get('/accounts/:index/qr', requireAdmin, async (req, res) => {
   }
 });
 
-router.post('/accounts/:index/start', requireAdmin, async (req, res) => {
+router.post('/accounts/:index/start', requireAccountAccess, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
     const dbAcc = await db.getAccountByIndex(index);
@@ -1036,7 +1037,7 @@ router.post('/accounts/:index/start', requireAdmin, async (req, res) => {
   }
 });
 
-router.post('/accounts/:index/reset', requireAdmin, async (req, res) => {
+router.post('/accounts/:index/reset', requireAccountAccess, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
     const result = await clusterManager.resetAccount(index, { awaitInit: false });
@@ -1046,7 +1047,7 @@ router.post('/accounts/:index/reset', requireAdmin, async (req, res) => {
   }
 });
 
-router.get('/accounts/:index/logs', requireAdmin, async (req, res) => {
+router.get('/accounts/:index/logs', requireAccountAccess, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
     const dbAcc = await db.getAccountByIndex(index);
@@ -1077,7 +1078,7 @@ router.get('/accounts/:index/logs', requireAdmin, async (req, res) => {
   }
 });
 
-router.post('/accounts/:index/clear-human-pause', requireAdmin, async (req, res) => {
+router.post('/accounts/:index/clear-human-pause', requireAccountAccess, async (req, res) => {
   try {
     clearHumanActiveChats();
     res.json({ ok: true, message: 'Human active chat pauses cleared successfully.' });
