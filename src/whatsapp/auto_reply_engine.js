@@ -989,7 +989,59 @@ export async function handleIncomingMessageAutoReply({ accountInstance, sock, me
       saveDalightLeadToSupabase(senderPhone, text, replyText, leadStatus).catch(() => {});
     } else if (customAutoReply) {
       const bizName = customAutoReply.business_name || tenant?.name || 'Notre Entreprise';
-      replyText = `Bonjour et bienvenue chez ${bizName} ! ✨\n\nNous avons bien reçu votre message et un conseiller vous répondra sous peu.\n\nComment pouvons-nous vous aider ?`;
+      const lowerText = text.toLowerCase();
+      const keywords = Array.isArray(customAutoReply.booking_keywords) && customAutoReply.booking_keywords.length > 0
+        ? customAutoReply.booking_keywords
+        : ['randevou', 'rdv', 'rezerve', 'rezève', 'reserv', 'commander', 'prix', 'pri', 'acheter', 'pale ak moun', 'humain'];
+      const isBookingOrEscalation = keywords.some(k => lowerText.includes(String(k).toLowerCase()));
+
+      // Optional Gemini AI response if tenant enabled AI + provided system_prompt
+      if (customAutoReply.use_ai && customAutoReply.system_prompt) {
+        const aiKey = customAutoReply.gemini_api_key || process.env.GEMINI_API_KEY || (await getDalightGeminiKey().catch(() => ''));
+        if (aiKey) {
+          for (const modelName of GEMINI_MODELS) {
+            try {
+              const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${aiKey}`;
+              const aiRes = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  systemInstruction: { parts: [{ text: customAutoReply.system_prompt }] },
+                  contents: [{ role: 'user', parts: [{ text: text.trim() }] }],
+                  generationConfig: { temperature: 0.4, maxOutputTokens: 350 }
+                })
+              });
+              if (aiRes.ok) {
+                const aiData = await aiRes.json();
+                const candidate = aiData?.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (candidate && candidate.trim()) {
+                  replyText = formatForWhatsApp(candidate.trim());
+                  break;
+                }
+              }
+            } catch {}
+          }
+        }
+      }
+
+      if (!replyText) {
+        if (isBookingOrEscalation && customAutoReply.booking_reply) {
+          replyText = customAutoReply.booking_reply;
+        } else if (customAutoReply.general_reply) {
+          replyText = customAutoReply.general_reply;
+        } else {
+          const bookingLine = customAutoReply.booking_url ? `\n\n👉 ${customAutoReply.booking_url}` : '';
+          replyText = `Bonjour et bienvenue chez ${bizName} ! ✨\n\nNous avons bien reçu votre message et un conseiller vous répondra sous peu.${bookingLine}\n\nComment pouvons-nous vous aider ?`;
+        }
+      }
+
+      if (isBookingOrEscalation && customAutoReply.alert_phone) {
+        const cleanAlert = String(customAutoReply.alert_phone).replace(/\D/g, '');
+        if (cleanAlert.length >= 8) {
+          alertRecipient = `${cleanAlert}@s.whatsapp.net`;
+          alertMessage = `🚨 *ALERTE ${bizName.toUpperCase()} — NOUVEAU CLIENT !*\n\n👤 *Client :* +${senderPhone}\n💬 *Message :* « ${text.trim()} »\n👉 *Répondre :* https://wa.me/${senderPhone}`;
+        }
+      }
     }
 
     if (!replyText) continue;

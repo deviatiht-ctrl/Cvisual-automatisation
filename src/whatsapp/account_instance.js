@@ -22,9 +22,16 @@ import { sessionStore } from './session_store.js';
 import { handleIncomingMessageAutoReply, botSentMessageIds, recordBotOutgoingMessage } from './auto_reply_engine.js';
 
 const silentPinoLogger = pino({ level: 'silent' });
-const FALLBACK_WA_VERSION = [2, 3000, 1054146148];
+const FALLBACK_WA_VERSION = [2, 3000, 1058320968];
 let cachedWaVersion = FALLBACK_WA_VERSION;
 let lastWaVersionFetchAt = 0;
+
+function withTimeout(promise, ms, label = 'operation') {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms))
+  ]);
+}
 
 async function resolveLatestWaVersion() {
   const now = Date.now();
@@ -32,7 +39,7 @@ async function resolveLatestWaVersion() {
     return cachedWaVersion;
   }
   try {
-    const webVer = await fetchLatestWaWebVersion({});
+    const webVer = await withTimeout(fetchLatestWaWebVersion({}), 5000, 'fetchLatestWaWebVersion');
     if (Array.isArray(webVer?.version) && webVer.version.length === 3) {
       cachedWaVersion = webVer.version;
       lastWaVersionFetchAt = now;
@@ -40,7 +47,7 @@ async function resolveLatestWaVersion() {
     }
   } catch {}
   try {
-    const bVer = await fetchLatestBaileysVersion();
+    const bVer = await withTimeout(fetchLatestBaileysVersion(), 5000, 'fetchLatestBaileysVersion');
     if (Array.isArray(bVer?.version) && bVer.version.length === 3) {
       cachedWaVersion = bVer.version;
       lastWaVersionFetchAt = now;
@@ -393,7 +400,12 @@ export class WhatsAppAccountInstance extends EventEmitter {
       console.log(`[Account ${this.accountIndex}] Restricted until ${this.restrictedUntil}, skipping init.`);
       return;
     }
-    if (this.isInitializing) return;
+    if (this.isInitializing) {
+      const stuckMs = Date.now() - (this._initStartedAt || 0);
+      if (stuckMs < 45000) return;
+      console.warn(`[Account ${this.accountIndex}] Initialization stuck for ${Math.round(stuckMs / 1000)}s — forcing restart.`);
+      this.isInitializing = false;
+    }
     if (userTriggered) {
       this.qrCycleCount = 0;
       this.restartAttempts = 0;
@@ -417,11 +429,14 @@ export class WhatsAppAccountInstance extends EventEmitter {
       this.client = null;
     }
     this.isInitializing = true;
+    this._initStartedAt = Date.now();
     this.lastError = null;
     await this.updateStatus('INITIALIZING', { qr_code_data_url: null });
 
     try {
-      await sessionStore.restore(this.accountIndex, this.sessionPath);
+      await withTimeout(sessionStore.restore(this.accountIndex, this.sessionPath), 12000, 'sessionStore.restore').catch(err => {
+        console.warn(`[Account ${this.accountIndex}] Session restore warning:`, err.message);
+      });
       if (gen !== this._initGeneration || this.isDestroyed) return;
 
       fs.mkdirSync(this.sessionPath, { recursive: true });

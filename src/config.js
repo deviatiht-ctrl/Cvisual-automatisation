@@ -33,8 +33,8 @@ export const config = {
   // Storage and WhatsApp Multi-Device Session Directory
   authDataDir: process.env.AUTH_DATA_DIR || path.resolve(process.cwd(), '.wwebjs_auth'),
 
-  // Lightweight Baileys sockets use ~15MB per line; standby lines only spawn on demand
-  maxConcurrentAccounts: Math.max(1, parseInt(process.env.MAX_CONCURRENT_ACCOUNTS || '6', 10)),
+  // Lightweight Baileys sockets use ~15MB per line; allow up to 20 concurrent lines for dedicated tenants
+  maxConcurrentAccounts: Math.max(1, parseInt(process.env.MAX_CONCURRENT_ACCOUNTS || '20', 10)),
 
   // Cloud Session Backup in Supabase Storage (survives ephemeral container restarts)
   sessionBackup: {

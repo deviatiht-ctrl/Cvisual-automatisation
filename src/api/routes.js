@@ -991,14 +991,34 @@ router.get('/accounts', requireAdmin, async (req, res) => {
   }
 });
 
+function ensureTenantLineOwnership(req, index) {
+  if (req.isAdmin) return null;
+  const allowed = Array.isArray(req.tenant?.dedicated_account_indices)
+    ? req.tenant.dedicated_account_indices
+    : [];
+  if (!allowed.includes(index)) {
+    return {
+      status: 403,
+      code: 'DEDICATED_LINE_FORBIDDEN',
+      error: `Liy WhatsApp #${index} pa dedye pou kle API ou a. Liy prive ou yo se: [${allowed.join(', ')}].`
+    };
+  }
+  return null;
+}
+
 router.get('/accounts/:index/qr', requireAccountAccess, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
+    const ownershipErr = ensureTenantLineOwnership(req, index);
+    if (ownershipErr) {
+      return res.status(ownershipErr.status).json({ ok: false, code: ownershipErr.code, error: ownershipErr.error });
+    }
     const dbAcc = await db.getAccountByIndex(index);
     let liveAcc = clusterManager.getAccount(index);
 
     if (dbAcc && dbAcc.is_enabled !== false) {
-      if (!liveAcc || (!liveAcc.isReady() && !liveAcc.isInitializing && liveAcc.status !== 'SCAN_QR')) {
+      const stuckInit = liveAcc?.isInitializing && (Date.now() - (liveAcc._initStartedAt || 0) > 45000);
+      if (!liveAcc || stuckInit || (!liveAcc.isReady() && !liveAcc.isInitializing && liveAcc.status !== 'SCAN_QR')) {
         liveAcc = await clusterManager.registerAndStartAccount(index, dbAcc.label, { userTriggered: true });
       }
     }
@@ -1026,6 +1046,10 @@ router.get('/accounts/:index/qr', requireAccountAccess, async (req, res) => {
 router.post('/accounts/:index/start', requireAccountAccess, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
+    const ownershipErr = ensureTenantLineOwnership(req, index);
+    if (ownershipErr) {
+      return res.status(ownershipErr.status).json({ ok: false, code: ownershipErr.code, error: ownershipErr.error });
+    }
     const dbAcc = await db.getAccountByIndex(index);
     const liveAcc = await clusterManager.registerAndStartAccount(index, dbAcc?.label, { userTriggered: true });
     res.json({
@@ -1042,6 +1066,10 @@ router.post('/accounts/:index/start', requireAccountAccess, async (req, res) => 
 router.post('/accounts/:index/reset', requireAccountAccess, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
+    const ownershipErr = ensureTenantLineOwnership(req, index);
+    if (ownershipErr) {
+      return res.status(ownershipErr.status).json({ ok: false, code: ownershipErr.code, error: ownershipErr.error });
+    }
     const result = await clusterManager.resetAccount(index, { awaitInit: false });
     res.json(result);
   } catch (err) {
@@ -1052,6 +1080,10 @@ router.post('/accounts/:index/reset', requireAccountAccess, async (req, res) => 
 router.get('/accounts/:index/logs', requireAccountAccess, async (req, res) => {
   try {
     const index = parseInt(req.params.index, 10);
+    const ownershipErr = ensureTenantLineOwnership(req, index);
+    if (ownershipErr) {
+      return res.status(ownershipErr.status).json({ ok: false, code: ownershipErr.code, error: ownershipErr.error });
+    }
     const dbAcc = await db.getAccountByIndex(index);
     const liveAcc = clusterManager.getAccount(index);
     const now = Date.now();
@@ -1979,19 +2011,157 @@ router.post('/admin/plan-requests/:id/reject', requireAdmin, async (req, res) =>
   }
 });
 
-router.post('/admin/accounts/add', requireAdmin, async (req, res) => {
+// ==============================================================================
+// SELF-SERVICE DEDICATED PRIVATE LINES & AUTO-REPLY CONCIERGE (Pro & Enterprise)
+// ==============================================================================
+
+router.get('/lines/dedicated', authenticateApiKey, async (req, res) => {
   try {
-    const { account_index, label, daily_reminder_limit = 25 } = req.body || {};
-    if (!account_index) {
-      return res.status(400).json({ ok: false, code: 'INVALID_REQUEST', error: 'account_index is required.' });
+    const dedicatedIndices = await db.getTenantDedicatedLines(req.tenant.id);
+    const allDbAccounts = await db.listAccounts();
+    const lines = dedicatedIndices.map(idx => {
+      const dbAcc = allDbAccounts.find(a => a.account_index === idx);
+      const liveAcc = clusterManager.getAccount(idx);
+      return {
+        account_index: idx,
+        label: dbAcc?.label || `${req.tenant.name} (Privé #${idx})`,
+        service_status: liveAcc?.status || dbAcc?.service_status || 'DISCONNECTED',
+        is_ready: liveAcc ? liveAcc.isReady() : false,
+        phone_number: liveAcc?.phoneNumber || dbAcc?.phone_number || null,
+        qr_code_data_url: liveAcc?.qrCodeDataUrl || dbAcc?.qr_code_data_url || null,
+        qr_endpoint: `/api/v1/accounts/${idx}/qr`
+      };
+    });
+
+    res.json({
+      ok: true,
+      tenant_id: req.tenant.id,
+      plan_tier: req.tenant.plan_tier,
+      count: lines.length,
+      lines
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, code: 'DEDICATED_LINES_ERROR', error: err.message });
+  }
+});
+
+router.post('/lines/dedicated', authenticateApiKey, async (req, res) => {
+  try {
+    const plan = req.tenant.plan_tier || 'starter';
+    if (plan === 'starter') {
+      return res.status(403).json({
+        ok: false,
+        code: 'PLAN_UPGRADE_REQUIRED',
+        error: 'Liy prive (dedye) disponib sèlman sou Plan Pro (jiska 2 liy) oswa Plan Enterprise (san limit).'
+      });
     }
 
-    const idx = parseInt(account_index, 10);
+    const currentLines = await db.getTenantDedicatedLines(req.tenant.id);
+    if (plan === 'pro' && currentLines.length >= 2) {
+      return res.status(403).json({
+        ok: false,
+        code: 'DEDICATED_LIMIT_REACHED',
+        error: 'Plan Pro a otorize maksimòm 2 liy prive. Pase sou Plan Enterprise pou plis liy.'
+      });
+    }
+
+    const allAccounts = await db.listAccounts();
+    const usedIndices = new Set(allAccounts.map(a => a.account_index));
+    let nextIdx = Math.max(4, ...(usedIndices.size > 0 ? Array.from(usedIndices) : [3])) + 1;
+    // Pick first unused index >= 4 (1 & 2 are shared pool, 3 is DALIGHT)
+    for (let candidate = 4; candidate <= 100; candidate++) {
+      if (!usedIndices.has(candidate)) {
+        nextIdx = candidate;
+        break;
+      }
+    }
+
+    const label = String(req.body?.label || `${req.tenant.name} (Privé #${nextIdx})`).trim();
+    const dailyReminderLimit = parseInt(req.body?.daily_reminder_limit, 10) || 25;
+
+    await db.createOrUpdateAccount({
+      account_index: nextIdx,
+      label,
+      tenant_id: req.tenant.id,
+      daily_reminder_limit: dailyReminderLimit,
+      is_enabled: true
+    });
+
+    const instance = await clusterManager.addAccount(nextIdx, label);
+
+    res.status(201).json({
+      ok: true,
+      message: `Liy prive #${nextIdx} kreye ak siksè pou ${req.tenant.name}. Eskane kòd QR la pou konekte nimewo a.`,
+      line: {
+        account_index: nextIdx,
+        label,
+        tenant_id: req.tenant.id,
+        service_status: instance.status || 'INITIALIZING',
+        qr_endpoint: `/api/v1/accounts/${nextIdx}/qr`,
+        start_endpoint: `/api/v1/accounts/${nextIdx}/start`,
+        reset_endpoint: `/api/v1/accounts/${nextIdx}/reset`
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, code: 'CREATE_DEDICATED_LINE_ERROR', error: err.message });
+  }
+});
+
+router.get('/lines/auto-reply', authenticateApiKey, async (req, res) => {
+  try {
+    const meta = (await db.getTenantMeta(req.tenant.id)) || {};
+    res.json({
+      ok: true,
+      tenant_id: req.tenant.id,
+      auto_reply: meta.auto_reply || { enabled: false }
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+router.put('/lines/auto-reply', authenticateApiKey, async (req, res) => {
+  try {
+    const currentMeta = (await db.getTenantMeta(req.tenant.id)) || {};
+    const updatedAutoReply = {
+      ...(currentMeta.auto_reply || {}),
+      ...(req.body || {})
+    };
+    await db.setTenantMeta(req.tenant.id, { auto_reply: updatedAutoReply });
+    res.json({
+      ok: true,
+      tenant_id: req.tenant.id,
+      auto_reply: updatedAutoReply,
+      message: 'Konfigirasyon Auto-Reply Concierge la anrejistre avèk siksè.'
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+router.post('/admin/accounts/add', requireAdmin, async (req, res) => {
+  try {
+    const { account_index, label, daily_reminder_limit = 25, tenant_id = null } = req.body || {};
+
+    let idx;
+    if (account_index !== undefined && account_index !== null && account_index !== '') {
+      idx = parseInt(account_index, 10);
+      if (!Number.isInteger(idx) || idx < 1) {
+        return res.status(400).json({ ok: false, code: 'INVALID_REQUEST', error: 'account_index must be a positive integer.' });
+      }
+    } else {
+      const allAccounts = await db.listAccounts();
+      const usedIndices = new Set(allAccounts.map(a => a.account_index));
+      idx = 4;
+      while (usedIndices.has(idx)) idx++;
+    }
+
     const lineLabel = label || `SIM Liy ${idx}`;
 
     await db.createOrUpdateAccount({
       account_index: idx,
       label: lineLabel,
+      tenant_id: tenant_id || null,
       daily_reminder_limit: parseInt(daily_reminder_limit, 10) || 25,
       is_enabled: true
     });
@@ -2004,6 +2174,7 @@ router.post('/admin/accounts/add', requireAdmin, async (req, res) => {
       account: {
         account_index: idx,
         label: lineLabel,
+        tenant_id: tenant_id || null,
         status: instance.status || 'STANDBY'
       }
     });
