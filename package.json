@@ -12,7 +12,7 @@
     "@cacheable/node-cache": "^3.1.1",
     "@hapi/boom": "^10.0.1",
     "@supabase/supabase-js": "^2.49.1",
-    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "@whiskeysockets/baileys": "^7.2.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
